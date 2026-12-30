@@ -257,6 +257,8 @@ fn validate_unqualified_table_names(
         in_select: bool,
         in_from: bool,
         expects_table: bool,
+        after_in_paren: bool,
+        has_comma: bool,
     }
 
     let mut outer = Vec::new();
@@ -280,11 +282,18 @@ fn validate_unqualified_table_names(
                             "EXTRACT" | "TRIM" | "SUBSTRING" | "POSITION" | "OVERLAY"
                         )
                 });
+                let after_in = previous.is_some_and(|previous| {
+                    previous.kind == TokenKind::Ident
+                        && !previous.quoted
+                        && previous.text.eq_ignore_ascii_case("IN")
+                });
                 outer.push(level);
                 level = Level {
                     in_select: level.in_select && !is_from_function,
                     in_from: level.expects_table,
                     expects_table: level.expects_table,
+                    after_in_paren: after_in || level.after_in_paren,
+                    has_comma: false,
                 };
                 continue;
             }
@@ -295,6 +304,7 @@ fn validate_unqualified_table_names(
             }
             TokenKind::Comma => {
                 level.expects_table = level.in_from;
+                level.has_comma = true;
                 continue;
             }
             // The ODBC form `{ OJ database.table ... }` hides a table reference.
@@ -348,6 +358,37 @@ fn validate_unqualified_table_names(
                     continue;
                 }
                 _ => {}
+            }
+        }
+
+        if level.after_in_paren
+            && !level.has_comma
+            && token.kind == TokenKind::Ident
+            && !is_member
+            && tokens
+                .get(index)
+                .is_some_and(|next| next.kind == TokenKind::Dot)
+        {
+            let mut cursor = index;
+            while tokens
+                .get(cursor)
+                .is_some_and(|next| next.kind == TokenKind::Dot)
+            {
+                cursor += 1;
+                if tokens
+                    .get(cursor)
+                    .is_some_and(|next| next.kind == TokenKind::Ident)
+                {
+                    cursor += 1;
+                } else {
+                    break;
+                }
+            }
+            if tokens
+                .get(cursor)
+                .is_some_and(|next| next.kind == TokenKind::RParen)
+            {
+                level.expects_table = true;
             }
         }
 
@@ -1643,6 +1684,9 @@ mod tests {
             "SELECT * FROM other.events",
             "SELECT * FROM `other` . `events`",
             "SELECT * FROM events WHERE id IN other.events",
+            "SELECT * FROM events WHERE id IN (secret_db.users)",
+            "SELECT 1 IN (secret_db.t)",
+            "SELECT * FROM events WHERE id IN (secret_db.t)",
             "WITH 1 AS y FROM other.events SELECT y",
             "SELECT (FROM other.events SELECT max(id))",
             "SELECT * FROM system.query_log",

@@ -623,10 +623,34 @@ fn is_clickhouse_word_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
+fn is_clickhouse_whitespace(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '\u{180E}' | '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}'
+        )
+}
+
+fn skip_clickhouse_whitespace(sql: &str) -> &str {
+    sql.trim_start_matches(is_clickhouse_whitespace)
+}
+
+fn previous_clickhouse_non_whitespace(sql: &str) -> Option<char> {
+    sql.chars().rev().find(|ch| !is_clickhouse_whitespace(*ch))
+}
+
 fn next_clickhouse_word(sql: &str, mut index: usize) -> Option<(String, usize)> {
     let bytes = sql.as_bytes();
-    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
-        index += 1;
+    loop {
+        if index >= bytes.len() {
+            return None;
+        }
+        let ch = sql[index..].chars().next()?;
+        if is_clickhouse_whitespace(ch) {
+            index += ch.len_utf8();
+        } else {
+            break;
+        }
     }
     let start = index;
     while index < bytes.len() && is_clickhouse_word_byte(bytes[index]) {
@@ -653,19 +677,14 @@ fn clickhouse_has_settings_clause(sql: &str) -> bool {
         if !word.eq_ignore_ascii_case("SETTINGS") {
             continue;
         }
-        if sql[..start]
-            .trim_end()
-            .chars()
-            .next_back()
-            .is_some_and(|previous| previous == '.')
+        if previous_clickhouse_non_whitespace(&sql[..start]).is_some_and(|previous| previous == '.')
         {
             continue;
         }
         let Some((_, next_end)) = next_clickhouse_word(sql, index) else {
             continue;
         };
-        let after_word = sql[next_end..].trim_start();
-        if after_word.starts_with('=') {
+        if skip_clickhouse_whitespace(&sql[next_end..]).starts_with('=') {
             return true;
         }
     }
@@ -687,7 +706,7 @@ fn clickhouse_has_external_table_function(sql: &str) -> bool {
         }
         let word = &sql[start..index];
         if word.eq_ignore_ascii_case("__QIDENT__") {
-            if sql[index..].trim_start().starts_with('(') {
+            if skip_clickhouse_whitespace(&sql[index..]).starts_with('(') {
                 return true;
             }
             continue;
@@ -698,15 +717,11 @@ fn clickhouse_has_external_table_function(sql: &str) -> bool {
         {
             continue;
         }
-        if sql[..start]
-            .trim_end()
-            .chars()
-            .next_back()
-            .is_some_and(|previous| previous == '.')
+        if previous_clickhouse_non_whitespace(&sql[..start]).is_some_and(|previous| previous == '.')
         {
             continue;
         }
-        if sql[index..].trim_start().starts_with('(') {
+        if skip_clickhouse_whitespace(&sql[index..]).starts_with('(') {
             return true;
         }
     }
@@ -2191,6 +2206,7 @@ mod tests {
             "SELECT replace(name, 'a', 'b') FROM t",
             "SELECT * REPLACE (name AS alias) FROM t",
             "SELECT * FROM system.settings",
+            "SELECT * FROM system\u{200B}.settings",
             "SELECT * FROM system.tables",
             "SELECT `a\\`b` FROM t",
             "SELECT `\\`'` FROM t",
@@ -2240,10 +2256,14 @@ mod tests {
             "--\rSELECT '\nDROP TABLE t --'",
             "SELECT 1 // comment\n; DROP TABLE t",
             "SELECT 1 SETTINGS max_result_rows = 0",
+            "SELECT 1 SETTINGS\u{200B}readonly=0",
+            "SELECT 1 SETTINGS\u{00A0}readonly=0",
             "SELECT * FROM t SETTINGS readonly = 0",
             "SELECT * FROM url('http://example.com')",
+            "SELECT * FROM url\u{200B}('http://example.com')",
             "SELECT * FROM remote('host', db.t)",
             "SELECT file('/etc/passwd')",
+            "SELECT file\u{FEFF}('/etc/passwd')",
             "SELECT `url`('http://example.com')",
             "SELECT * FROM system.settings SETTINGS readonly = 0",
             "SHOW CREATE TABLE t INTO OUTFILE '/tmp/x'",
