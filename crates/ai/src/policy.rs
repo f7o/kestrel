@@ -1,5 +1,6 @@
 //! Agent-scope resolution, read-only SQL validation, function allowlist and policy helpers.
 
+use kestrel_core::clickhouse_lex::{ClickHouseSpanKind, scan_clickhouse_span};
 use kestrel_core::mysql_lex::{MySqlSpanKind, MySqlWordKind, scan_mysql_span, scan_mysql_word};
 use kestrel_core::{
     AgentPolicy, AgentScope, Dialect, Environment, ScopedConnection, ServiceKind,
@@ -49,6 +50,7 @@ pub(crate) fn dialect_for_kind(kind: ServiceKind) -> Option<Dialect> {
         ServiceKind::Postgres => Some(Dialect::Postgres),
         ServiceKind::Mssql => Some(Dialect::TSql),
         ServiceKind::MySql => Some(Dialect::MySql),
+        ServiceKind::ClickHouse => Some(Dialect::ClickHouse),
         _ => None,
     }
 }
@@ -163,8 +165,16 @@ pub(crate) fn validate_probe_sql(sql: &str, dialect: Dialect) -> Result<(), Stri
     ensure_read_only_dialect(sql, dialect)
         .map_err(|err| format!("SQL is not allowed in read-only probes: {err}"))?;
     validate_qualified_names(&tokens)?;
-    if dialect == Dialect::MySql {
-        validate_mysql_table_names(&tokens)?;
+    match dialect {
+        Dialect::MySql => {
+            validate_unqualified_table_names(&tokens, &["information_schema"], "MySQL")?
+        }
+        Dialect::ClickHouse => validate_unqualified_table_names(
+            &tokens,
+            &["system", "information_schema"],
+            "ClickHouse",
+        )?,
+        _ => {}
     }
     validate_functions(&tokens, dialect)?;
     Ok(())
@@ -203,12 +213,16 @@ fn validate_qualified_names(tokens: &[Token]) -> Result<(), String> {
     Ok(())
 }
 
-/// Rejects `database.table` references in MySQL probes.
+/// Rejects table references that leave the active database in engines without a schema level.
 ///
-/// MySQL has no schema level, so a two-part table name already leaves the active database, which
-/// is what the three-part rule prevents for the other dialects. Two-part column names such as
-/// `orders.id` stay allowed, and so is the metadata in `information_schema`.
-fn validate_mysql_table_names(tokens: &[Token]) -> Result<(), String> {
+/// MySQL and ClickHouse have no schema level, so a two-part table name already leaves the active
+/// database, which is what the three-part rule prevents for the other dialects. Two-part column
+/// names such as `orders.id` stay allowed, and so is the metadata schemas in `metadata_schemas`.
+fn validate_unqualified_table_names(
+    tokens: &[Token],
+    metadata_schemas: &[&str],
+    dialect_name: &str,
+) -> Result<(), String> {
     /// Parsing state of one parenthesis level.
     #[derive(Clone, Copy, Default)]
     struct Level {
@@ -291,10 +305,13 @@ fn validate_mysql_table_names(tokens: &[Token]) -> Result<(), String> {
         let qualified = tokens
             .get(index)
             .is_some_and(|next| next.kind == TokenKind::Dot);
-        if qualified && !token.text.eq_ignore_ascii_case("information_schema") {
+        let is_metadata = metadata_schemas
+            .iter()
+            .any(|schema| token.text.eq_ignore_ascii_case(schema));
+        if qualified && !is_metadata {
             return Err(format!(
-                "`{}` names another database; use unqualified table names and pass the \
-                 `database` argument to query a different database",
+                "`{}` names another database in {dialect_name}; use unqualified table names and \
+                 pass the `database` argument to query a different database",
                 token.text
             ));
         }
@@ -361,6 +378,40 @@ fn tokenize(sql: &str, dialect: Dialect) -> Vec<Token> {
         if current.is_whitespace() {
             index += 1;
             continue;
+        }
+        if dialect == Dialect::ClickHouse
+            && let Some(span) = scan_clickhouse_span(sql.as_bytes(), offsets[index])
+        {
+            let start = offsets[index];
+            match span.kind {
+                ClickHouseSpanKind::Comment => {
+                    // Broken or ambiguous regions are rejected by the read-only guard.
+                    if span.end <= start {
+                        index += 1;
+                    } else {
+                        index = offsets.partition_point(|offset| *offset < span.end);
+                    }
+                    continue;
+                }
+                ClickHouseSpanKind::String => {
+                    index = offsets.partition_point(|offset| *offset < span.end);
+                    continue;
+                }
+                ClickHouseSpanKind::QuotedIdent => {
+                    let content_end = span.end.saturating_sub(usize::from(span.closed));
+                    let content = sql
+                        .get(start + 1..content_end)
+                        .unwrap_or_default()
+                        .to_string();
+                    tokens.push(Token {
+                        kind: TokenKind::Ident,
+                        text: content,
+                        quoted: true,
+                    });
+                    index = offsets.partition_point(|offset| *offset < span.end);
+                    continue;
+                }
+            }
         }
         if dialect == Dialect::MySql
             && let Some(span) = scan_mysql_span(sql.as_bytes(), offsets[index])
@@ -492,7 +543,8 @@ fn tokenize(sql: &str, dialect: Dialect) -> Vec<Token> {
             while index < chars.len()
                 && (chars[index].is_alphanumeric()
                     || matches!(chars[index], '_' | '$' | '@')
-                    || (chars[index] == '#' && dialect != Dialect::MySql))
+                    || (chars[index] == '#'
+                        && !matches!(dialect, Dialect::MySql | Dialect::ClickHouse)))
             {
                 index += 1;
             }
@@ -691,7 +743,9 @@ fn validate_functions(tokens: &[Token], dialect: Dialect) -> Result<(), String> 
 
         let allowed_function = ALLOWED_FUNCTIONS.contains(&function_upper.as_str())
             || (dialect == Dialect::MySql
-                && MYSQL_ALLOWED_FUNCTIONS.contains(&function_upper.as_str()));
+                && MYSQL_ALLOWED_FUNCTIONS.contains(&function_upper.as_str()))
+            || (dialect == Dialect::ClickHouse
+                && CLICKHOUSE_ALLOWED_FUNCTIONS.contains(&function_upper.as_str()));
         let safe_qualifier = chain.len() == 1
             || chain[..chain.len() - 1].iter().all(|part| {
                 SAFE_FUNCTION_SCHEMAS.contains(&part.text.to_ascii_uppercase().as_str())
@@ -1082,6 +1136,84 @@ const ALLOWED_FUNCTIONS: &[&str] = &[
     "GEN_RANDOM_UUID",
 ];
 
+/// Read-only built-ins that only exist in ClickHouse.
+///
+/// Functions with external side effects (`file`, `url`, `remote`, `jdbc`, `sleep`) are left out
+/// on purpose.
+const CLICKHOUSE_ALLOWED_FUNCTIONS: &[&str] = &[
+    "TOSTRING",
+    "TOINT8",
+    "TOINT16",
+    "TOINT32",
+    "TOINT64",
+    "TOINT128",
+    "TOUINT8",
+    "TOUINT16",
+    "TOUINT32",
+    "TOUINT64",
+    "TOFLOAT32",
+    "TOFLOAT64",
+    "TODECIMAL",
+    "TOUUID",
+    "TODATE",
+    "TODATETIME",
+    "TODATETIME64",
+    "TOYYYYMM",
+    "TOYYYYMMDD",
+    "TOSTARTOFDAY",
+    "TOSTARTOFHOUR",
+    "TOSTARTOFWEEK",
+    "TOSTARTOFMONTH",
+    "TOSTARTOFQUARTER",
+    "TOSTARTOFYEAR",
+    "TOSTARTOFINTERVAL",
+    "TOTIMEZONE",
+    "TOTYPENAME",
+    "FORMATDATETIME",
+    "PARSEDATETIMEBESTEFFORT",
+    "DATEDIFF",
+    "DATESUB",
+    "DATEADD",
+    "TUNIXTIMESTAMP",
+    "FROMUNIXTIMESTAMP",
+    "UNIX_TIMESTAMP",
+    "GROUPARRAY",
+    "UNIQ",
+    "UNIQEXACT",
+    "UNIQCOMBINED",
+    "ARGMAX",
+    "ARGMIN",
+    "ANY",
+    "ANYLAST",
+    "MEDIAN",
+    "QUANTILE",
+    "COUNTIF",
+    "SUMIF",
+    "AVGIF",
+    "MINIF",
+    "MAXIF",
+    "MULTIIF",
+    "ARRAYJOIN",
+    "ARRAYMAP",
+    "ARRAYFILTER",
+    "SPLITBYCHAR",
+    "SPLITBYSTRING",
+    "HAS",
+    "EMPTY",
+    "NOTEMPTY",
+    "POSITIONCASEINSENSITIVE",
+    "MATCH",
+    "ACCURATECAST",
+    "STARTSWITH",
+    "ENDSWITH",
+    "VERSION",
+    "CURRENTDATABASE",
+    "HOSTNAME",
+    "JSONEXTRACTSTRING",
+    "JSONEXTRACTINT",
+    "FORMATREADABLESIZE",
+];
+
 /// Read-only built-ins that only exist in MySQL and MariaDB.
 ///
 /// `SLEEP`, `BENCHMARK`, `GET_LOCK`, `LOAD_FILE` and similar functions are left out on purpose.
@@ -1401,6 +1533,38 @@ mod tests {
         assert!(is_permission_denied_error(
             "SELECT command denied to user 'app'@'%' for table 'users'"
         ));
+    }
+
+    #[test]
+    fn clickhouse_probes_follow_clickhouse_rules() {
+        let check = |sql: &str| validate_probe_sql(sql, Dialect::ClickHouse);
+        for sql in [
+            "SELECT id, `name` FROM events WHERE id = 1",
+            "SELECT count(), uniq(user_id), toStartOfHour(ts) FROM events GROUP BY toStartOfHour(ts)",
+            "SELECT * FROM system.tables WHERE database = currentDatabase()",
+            "SELECT * FROM \"events\" LIMIT 10",
+            "SELECT 1 # SLEEP(3)",
+            "SELECT 1 -- comment\n",
+            "SELECT 'a\\'b' AS s",
+            "WITH totals AS (SELECT team_id, count() AS n FROM events GROUP BY team_id) SELECT * FROM totals",
+        ] {
+            check(sql).unwrap_or_else(|err| panic!("expected `{sql}` to be allowed, got {err}"));
+        }
+        for sql in [
+            "SELECT * FROM other.events",
+            "SELECT * FROM `other` . `events`",
+            "SELECT 1; SELECT 2",
+            "SELECT * FROM events INTO OUTFILE '/tmp/x'",
+            "SELECT sleep(3)",
+            "SELECT * FROM db.tbl.extra",
+            "SELECT 1 /* outer /* inner */ */",
+            "UPDATE events SET value = 1",
+            "SELECT file('/etc/passwd')",
+            "SELECT * FROM events WHERE x = 'unterminated",
+        ] {
+            assert!(check(sql).is_err(), "expected `{sql}` to be rejected");
+        }
+        validate_single_statement("SELECT 'a\\'; b' # ; c", Dialect::ClickHouse).unwrap();
     }
 
     #[test]

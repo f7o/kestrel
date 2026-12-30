@@ -19,6 +19,7 @@ Kestrel is a native Rust + GPUI desktop client for databases, queues, caches, ob
 | `kestrel-provider-postgres` | `crates/providers/postgres` | PostgreSQL SQL and server administration provider |
 | `kestrel-provider-mssql` | `crates/providers/mssql` | SQL Server / MSSQL SQL and server administration provider |
 | `kestrel-provider-mysql` | `crates/providers/mysql` | MySQL and MariaDB SQL provider |
+| `kestrel-provider-clickhouse` | `crates/providers/clickhouse` | ClickHouse SQL provider over the HTTP interface |
 | `kestrel-provider-mongodb` | `crates/providers/mongodb` | MongoDB document provider |
 | `kestrel-provider-redis` | `crates/providers/redis` | Redis key/value provider |
 | `kestrel-provider-rabbitmq` | `crates/providers/rabbitmq` | RabbitMQ queue provider |

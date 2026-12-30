@@ -3,6 +3,7 @@
 //! The functions here only handle identifier quoting and preview statements. They are not a SQL
 //! parser and must never be used to interpolate user supplied values.
 
+use crate::clickhouse_lex::{ClickHouseSpanKind, scan_clickhouse_span};
 use crate::mysql_lex::{MySqlSpanKind, scan_mysql_span};
 use crate::provider::TableRef;
 use crate::sql_guard::Dialect;
@@ -43,6 +44,11 @@ pub fn quote_mysql_ident(ident: &str) -> String {
     format!("`{}`", ident.replace('`', "``"))
 }
 
+/// Quotes a ClickHouse identifier with backticks, doubling embedded backticks.
+pub fn quote_clickhouse_ident(ident: &str) -> String {
+    format!("`{}`", ident.replace('`', "``"))
+}
+
 /// Builds `SELECT * FROM <table> LIMIT <limit>` with quoted identifiers.
 pub fn select_preview(table: &TableRef, limit: usize) -> String {
     match &table.schema {
@@ -73,7 +79,7 @@ pub fn select_preview_dialect(table: &TableRef, limit: usize, dialect: Dialect) 
                 quote_tsql_ident(&table.name)
             ),
         },
-        Dialect::MySql => match &table.schema {
+        Dialect::MySql | Dialect::ClickHouse => match &table.schema {
             Some(schema) => format!(
                 "SELECT * FROM {}.{} LIMIT {limit}",
                 quote_mysql_ident(schema),
@@ -92,9 +98,11 @@ pub fn select_preview_dialect(table: &TableRef, limit: usize, dialect: Dialect) 
 /// Leading/trailing whitespace and a single optional trailing `;` are ignored. Parts may be bare
 /// identifiers, double-quoted identifiers (with `""` escapes), or, for [`Dialect::TSql`],
 /// bracket-quoted identifiers (with `]]` escapes). [`Dialect::MySql`] quotes identifiers with
-/// backticks and treats double quotes as strings, so those are rejected. Bare identifiers follow the SQL folding rules:
-/// PostgreSQL folds them to lower case while quoted identifiers keep their exact spelling.
-/// Anything else, including whitespace around dots or more than three parts, is rejected.
+/// backticks and treats double quotes as strings, so those are rejected. [`Dialect::ClickHouse`]
+/// accepts both backticks and double quotes and preserves bare identifier case. Bare identifiers
+/// follow the SQL folding rules: PostgreSQL folds them to lower case while quoted identifiers keep
+/// their exact spelling. Anything else, including whitespace around dots or more than three parts,
+/// is rejected.
 pub fn parse_object_name(raw: &str, dialect: Dialect) -> Option<Vec<String>> {
     let trimmed = raw.trim();
     let trimmed = match trimmed.strip_suffix(';') {
@@ -128,7 +136,9 @@ fn parse_identifier_part(input: &str, dialect: Dialect) -> Option<(String, &str)
     let first = input.chars().next()?;
     match first {
         '"' if dialect != Dialect::MySql => parse_quoted_part(input, '"', '"'),
-        '`' if dialect == Dialect::MySql => parse_quoted_part(input, '`', '`'),
+        '`' if matches!(dialect, Dialect::MySql | Dialect::ClickHouse) => {
+            parse_quoted_part(input, '`', '`')
+        }
         '[' if dialect == Dialect::TSql => parse_quoted_part(input, '[', ']'),
         ch if is_bare_identifier_start(ch, dialect) => {
             let end = input
@@ -139,7 +149,7 @@ fn parse_identifier_part(input: &str, dialect: Dialect) -> Option<(String, &str)
             let part = &input[..end];
             let part = match dialect {
                 Dialect::Postgres => part.to_lowercase(),
-                Dialect::TSql | Dialect::MySql => part.to_string(),
+                Dialect::TSql | Dialect::MySql | Dialect::ClickHouse => part.to_string(),
             };
             Some((part, &input[end..]))
         }
@@ -182,7 +192,7 @@ fn is_bare_identifier_start(ch: char, dialect: Dialect) -> bool {
 fn is_bare_identifier_continue(ch: char, dialect: Dialect) -> bool {
     ch.is_alphanumeric()
         || matches!(ch, '_' | '$')
-        || (dialect != Dialect::MySql && ch == '#')
+        || (!matches!(dialect, Dialect::MySql | Dialect::ClickHouse) && ch == '#')
         || (dialect == Dialect::TSql && ch == '@')
 }
 
@@ -195,8 +205,9 @@ struct IdentToken {
 /// Returns the byte range of the (possibly qualified) identifier at `byte_offset` in `sql`.
 ///
 /// The scan skips single-quoted strings, `--` line comments and `/* ... */` block comments; an
-/// offset inside any of those yields `None`. MySQL text follows the rules of [`crate::mysql_lex`]. The caret may sit inside an identifier or directly
-/// after its last character. The returned slice always parses with [`parse_object_name`].
+/// offset inside any of those yields `None`. MySQL and ClickHouse text follows the rules of
+/// [`crate::mysql_lex`] and [`crate::clickhouse_lex`]. The caret may sit inside an identifier or
+/// directly after its last character. The returned slice always parses with [`parse_object_name`].
 pub fn identifier_at(
     sql: &str,
     byte_offset: usize,
@@ -216,6 +227,21 @@ pub fn identifier_at(
             && let Some(span) = scan_mysql_span(bytes, index)
         {
             if span.kind == MySqlSpanKind::QuotedIdent && span.closed {
+                tokens.push(IdentToken {
+                    start: index,
+                    end: span.end,
+                });
+            } else {
+                forbidden.push(index..span.end);
+            }
+            index = span.end;
+            continue;
+        }
+
+        if dialect == Dialect::ClickHouse
+            && let Some(span) = scan_clickhouse_span(bytes, index)
+        {
+            if span.kind == ClickHouseSpanKind::QuotedIdent && span.closed {
                 tokens.push(IdentToken {
                     start: index,
                     end: span.end,
@@ -739,5 +765,40 @@ mod tests {
             None
         );
         assert_eq!(identifier_at(sql, sql.len() - 1, Dialect::MySql), None);
+    }
+
+    #[test]
+    fn clickhouse_previews_and_names_preserve_case_and_accept_both_quotes() {
+        assert_eq!(quote_clickhouse_ident("we`ird"), "`we``ird`");
+        assert_eq!(
+            select_preview_dialect(&table(Some("analytics"), "Events"), 25, Dialect::ClickHouse),
+            "SELECT * FROM `analytics`.`Events` LIMIT 25"
+        );
+        assert_eq!(
+            parse_object_name("Analytics.`or``der`;", Dialect::ClickHouse),
+            Some(vec!["Analytics".to_string(), "or`der".to_string()])
+        );
+        assert_eq!(
+            parse_object_name("\"Analytics\".\"Events\"", Dialect::ClickHouse),
+            Some(vec!["Analytics".to_string(), "Events".to_string()])
+        );
+
+        let sql = "SELECT `users`, 'a\\'users' FROM `analytics`.Events -- users\n# users";
+        let target = sql.find("`analytics`").unwrap();
+        assert_eq!(
+            identifier_at(sql, target + 8, Dialect::ClickHouse),
+            Some(target..target + "`analytics`.Events".len())
+        );
+        let quoted_start = sql.find("`users`").unwrap();
+        assert_eq!(
+            identifier_at(sql, quoted_start + 1, Dialect::ClickHouse),
+            Some(quoted_start..quoted_start + "`users`".len())
+        );
+        let string_start = sql.find("'a\\'users'").unwrap();
+        assert_eq!(
+            identifier_at(sql, string_start + 4, Dialect::ClickHouse),
+            None
+        );
+        assert_eq!(identifier_at(sql, sql.len() - 1, Dialect::ClickHouse), None);
     }
 }

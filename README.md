@@ -35,6 +35,7 @@
 | **PostgreSQL** | SQL console, multi-result tabs, WHERE filter, FK navigation, ER diagrams, row counts, roles/grants DDL, tablespaces |
 | **SQL Server / MSSQL** | SQL console, Windows Auth & SQL Auth, ER diagrams, row counts, server/database principals, linked servers |
 | **MySQL / MariaDB** | SQL console, database and table browser, inline cell editing, read-only mode, query cancellation |
+| **ClickHouse** | SQL console, database and table browser, typed results, read-only mode, query cancellation ([details](docs/clickhouse.md)) |
 | **MongoDB** | Find & aggregation pipelines, table & Extended JSON views, document CRUD, Atlas SRV & replica sets |
 | **Redis** | Key browser, scanner, inspector, command runner |
 | **RabbitMQ** | Queues, exchanges, bindings, message peek/publish |
@@ -62,7 +63,7 @@ Kestrel compiles to a single native binary with GPU-accelerated rendering (`gpui
 
 ## SSH Tunnels
 
-Connect to PostgreSQL, MySQL / MariaDB, SQL Server, and Redis through an SSH bastion configured per connection:
+Connect to PostgreSQL, MySQL / MariaDB, SQL Server, and Redis through an SSH bastion configured per connection (ClickHouse tunnels are not supported yet):
 
 - Authenticate to the bastion with a password stored in the OS keyring, an OpenSSH private key (with an optional stored passphrase), or a running SSH agent.
 - Host keys are verified on first use (TOFU). Unknown keys show their algorithm and SHA-256 fingerprint for confirmation, and trusted keys are written to Kestrel's managed `known_hosts` file. Changed or revoked keys are refused without an override.
@@ -88,7 +89,7 @@ Open a specific demo view with `KESTREL_DEMO_VIEW`:
 KESTREL_DEMO_VIEW=mongodb cargo run -p kestrel -- --demo
 ```
 
-Supported views: `mongodb`, `terminal`, `logs`, `redis`, `rabbitmq`, `minio`, `jenkins`.
+Supported views: `clickhouse`, `mongodb`, `terminal`, `logs`, `redis`, `rabbitmq`, `minio`, `jenkins`.
 
 ## Building from Source
 

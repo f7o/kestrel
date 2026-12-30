@@ -4,15 +4,17 @@
 //! string literals, splits the input into statements, verifies that every statement starts with a
 //! read-only keyword and that no write/DDL/transaction keyword appears as a standalone token.
 //!
-//! Three dialects are supported: PostgreSQL, T-SQL and MySQL. The T-SQL path additionally splits
-//! scripts on `GO` batch separators and restricts `SET` to session options that cannot weaken
-//! read-only execution. The MySQL path follows the lexical rules in [`crate::mysql_lex`].
+//! Four dialects are supported: PostgreSQL, T-SQL, MySQL and ClickHouse. The T-SQL path
+//! additionally splits scripts on `GO` batch separators and restricts `SET` to session options
+//! that cannot weaken read-only execution. The MySQL and ClickHouse paths follow the lexical rules
+//! in [`crate::mysql_lex`] and [`crate::clickhouse_lex`].
 //!
 //! Providers must still enforce read-only mode at the protocol level (for example by opening
 //! read-only transactions), because every string based guard can be bypassed by creative SQL.
 
 use serde::{Deserialize, Serialize};
 
+use crate::clickhouse_lex::{ClickHouseSpanKind, scan_clickhouse_span};
 use crate::error::{CoreError, CoreResult};
 use crate::mysql_lex::{MySqlSpanKind, MySqlWordKind, scan_mysql_span, scan_mysql_word};
 use crate::plan::ExplainMode;
@@ -30,6 +32,9 @@ pub enum Dialect {
     /// MySQL and MariaDB.
     #[serde(rename = "mysql")]
     MySql,
+    /// ClickHouse.
+    #[serde(rename = "clickhouse")]
+    ClickHouse,
 }
 
 /// Keywords that may start a read-only PostgreSQL statement.
@@ -48,6 +53,23 @@ const TSQL_ALLOWED_PREFIXES: &[&str] = &["SELECT", "WITH", "DECLARE", "SET", "PR
 /// Keywords that may start a read-only MySQL statement.
 const MYSQL_ALLOWED_PREFIXES: &[&str] = &[
     "SELECT", "WITH", "SHOW", "EXPLAIN", "DESCRIBE", "DESC", "VALUES", "TABLE",
+];
+
+/// Keywords that may start a read-only ClickHouse statement.
+const CLICKHOUSE_ALLOWED_PREFIXES: &[&str] = &[
+    "SELECT", "WITH", "SHOW", "EXPLAIN", "DESCRIBE", "DESC", "VALUES", "TABLE",
+];
+
+/// Keywords that must never appear as standalone tokens in a read-only ClickHouse statement.
+///
+/// `INTO` rejects `SELECT ... INTO OUTFILE`. `SYSTEM` is intentionally absent because `system.*`
+/// is a normal read-only table qualifier; the prefix allowlist already rejects top-level `SYSTEM`
+/// administration statements.
+const CLICKHOUSE_FORBIDDEN_KEYWORDS: &[&str] = &[
+    "INSERT", "UPDATE", "DELETE", "REPLACE", "MERGE", "CREATE", "ALTER", "DROP", "TRUNCATE",
+    "OPTIMIZE", "KILL", "GRANT", "REVOKE", "SET", "RESET", "USE", "ATTACH", "DETACH", "RENAME",
+    "EXCHANGE", "MOVE", "BACKUP", "RESTORE", "BEGIN", "COMMIT", "ROLLBACK", "CALL", "WATCH",
+    "INTO", "OUTFILE",
 ];
 
 /// Keywords that must never appear as standalone tokens in a read-only MySQL statement.
@@ -272,7 +294,7 @@ pub fn is_read_only_dialect(sql: &str, dialect: Dialect) -> bool {
 pub fn ensure_read_only_dialect(sql: &str, dialect: Dialect) -> CoreResult<()> {
     let cleaned = strip_literals_and_comments(sql, dialect, true)?;
     match dialect {
-        Dialect::Postgres | Dialect::MySql => check_script(&cleaned, dialect),
+        Dialect::Postgres | Dialect::MySql | Dialect::ClickHouse => check_script(&cleaned, dialect),
         Dialect::TSql => split_batches(&cleaned)
             .into_iter()
             .try_for_each(|batch| check_script(batch, dialect)),
@@ -307,7 +329,7 @@ pub fn ensure_explainable(
     }
 
     match dialect {
-        Dialect::Postgres | Dialect::MySql => Ok(()),
+        Dialect::Postgres | Dialect::MySql | Dialect::ClickHouse => Ok(()),
         Dialect::TSql => {
             if has_go_separator_line(sql) {
                 return Err(CoreError::Query(
@@ -474,6 +496,7 @@ fn check_script(cleaned: &str, dialect: Dialect) -> CoreResult<()> {
             Dialect::Postgres => POSTGRES_ALLOWED_PREFIXES,
             Dialect::TSql => TSQL_ALLOWED_PREFIXES,
             Dialect::MySql => MYSQL_ALLOWED_PREFIXES,
+            Dialect::ClickHouse => CLICKHOUSE_ALLOWED_PREFIXES,
         };
         if !allowed.contains(&first.as_str()) {
             return Err(CoreError::ReadOnlyViolation(
@@ -485,6 +508,7 @@ fn check_script(cleaned: &str, dialect: Dialect) -> CoreResult<()> {
             Dialect::Postgres => check_postgres_statement(&tokens)?,
             Dialect::TSql => check_tsql_statement(&tokens)?,
             Dialect::MySql => check_mysql_statement(&tokens)?,
+            Dialect::ClickHouse => check_clickhouse_statement(&tokens)?,
         }
     }
 
@@ -520,6 +544,29 @@ fn check_postgres_statement(tokens: &[String]) -> CoreResult<()> {
     if tokens
         .iter()
         .any(|token| POSTGRES_FORBIDDEN_KEYWORDS.contains(&token.as_str()))
+    {
+        return Err(CoreError::ReadOnlyViolation(
+            "statement is not read-only".into(),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Applies the ClickHouse-specific token rules.
+fn check_clickhouse_statement(tokens: &[String]) -> CoreResult<()> {
+    let first = tokens.first().map(String::as_str);
+    // `SHOW CREATE TABLE` is read-only even though it contains the `CREATE` keyword.
+    if first == Some("SHOW") {
+        return Ok(());
+    }
+
+    let explain_analyze = first == Some("EXPLAIN") && tokens.iter().any(|token| token == "ANALYZE");
+
+    if explain_analyze
+        || tokens
+            .iter()
+            .any(|token| CLICKHOUSE_FORBIDDEN_KEYWORDS.contains(&token.as_str()))
     {
         return Err(CoreError::ReadOnlyViolation(
             "statement is not read-only".into(),
@@ -744,6 +791,9 @@ fn strip_literals_and_comments(sql: &str, dialect: Dialect, strict: bool) -> Cor
     if dialect == Dialect::MySql {
         return strip_mysql_literals_and_comments(sql);
     }
+    if dialect == Dialect::ClickHouse {
+        return strip_clickhouse_literals_and_comments(sql);
+    }
 
     let chars: Vec<char> = sql.chars().collect();
     let mut cleaned = String::with_capacity(sql.len());
@@ -950,6 +1000,40 @@ fn strip_mysql_literals_and_comments(sql: &str) -> CoreResult<String> {
             _ => cleaned.push(' '),
         }
         index = span.end;
+    }
+
+    Ok(cleaned)
+}
+
+/// ClickHouse counterpart of [`strip_literals_and_comments`].
+///
+/// Comments and string literals become spaces; quoted identifiers become `__QIDENT__` so a quoted
+/// keyword cannot trip the forbidden-token list while a quoted first identifier is still visible.
+/// Unterminated regions and nested block comments are rejected conservatively.
+fn strip_clickhouse_literals_and_comments(sql: &str) -> CoreResult<String> {
+    let bytes = sql.as_bytes();
+    let mut cleaned = String::with_capacity(sql.len());
+    let mut index = 0usize;
+
+    while index < sql.len() {
+        if let Some(span) = scan_clickhouse_span(bytes, index) {
+            if !span.closed || span.ambiguous {
+                return Err(CoreError::ReadOnlyViolation(
+                    "statement is not read-only".into(),
+                ));
+            }
+            match span.kind {
+                ClickHouseSpanKind::QuotedIdent => cleaned.push_str(" __QIDENT__ "),
+                ClickHouseSpanKind::Comment | ClickHouseSpanKind::String => cleaned.push(' '),
+            }
+            index = span.end;
+            continue;
+        }
+        let Some(current) = sql[index..].chars().next() else {
+            break;
+        };
+        cleaned.push(current);
+        index += current.len_utf8();
     }
 
     Ok(cleaned)
@@ -1948,5 +2032,74 @@ mod tests {
             vec!["/* nested /* GO */ GO */ SELECT 1", "SELECT 2"]
         );
         assert_eq!(split_batches("-- GO\nSELECT 1"), vec!["-- GO\nSELECT 1"]);
+    }
+
+    #[test]
+    fn clickhouse_read_only_allows_queries_and_read_only_show() {
+        for sql in [
+            "SELECT 1",
+            "WITH 1 AS x SELECT x",
+            "SELECT * FROM `system`.`tables`",
+            "SELECT * FROM \"system\".\"tables\"",
+            "SELECT * FROM system.tables FORMAT JSON",
+            "SELECT 1 -- ; DROP TABLE x",
+            "SELECT '#not a comment' AS value",
+            "SELECT $$not-a-dollar-quote$$",
+            "SHOW TABLES",
+            "SHOW CREATE TABLE analytics.events",
+            "DESCRIBE TABLE analytics.events",
+            "EXPLAIN SELECT 1",
+        ] {
+            assert!(
+                ensure_read_only_dialect(sql, Dialect::ClickHouse).is_ok(),
+                "`{sql}` should be read-only"
+            );
+        }
+    }
+
+    #[test]
+    fn clickhouse_read_only_rejects_writes_and_admin_statements() {
+        for sql in [
+            "INSERT INTO t VALUES (1)",
+            "ALTER TABLE t UPDATE x = 1",
+            "ALTER TABLE t DELETE WHERE x = 1",
+            "CREATE TABLE t (x UInt8) ENGINE = Memory",
+            "DROP TABLE t",
+            "TRUNCATE TABLE t",
+            "OPTIMIZE TABLE t FINAL",
+            "KILL QUERY WHERE query_id = 'x'",
+            "SYSTEM RELOAD DICTIONARY x",
+            "SET readonly = 0",
+            "GRANT SELECT ON *.* TO u",
+            "REVOKE SELECT ON *.* FROM u",
+            "RENAME TABLE a TO b",
+            "ATTACH TABLE t",
+            "DETACH TABLE t",
+            "SELECT * INTO OUTFILE '/tmp/x' FROM t",
+            "EXPLAIN ANALYZE SELECT 1",
+            "SELECT 1; DROP TABLE t",
+            "WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x",
+        ] {
+            assert!(
+                ensure_read_only_dialect(sql, Dialect::ClickHouse).is_err(),
+                "`{sql}` must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn clickhouse_read_only_rejects_ambiguous_lexical_regions() {
+        for sql in [
+            "SELECT 'unterminated",
+            "SELECT * FROM `unterminated",
+            "SELECT 1 /* unterminated",
+            "SELECT 1 /* outer /* inner */ */",
+            "SELECT `drop` FROM t; DELETE FROM t",
+        ] {
+            assert!(
+                ensure_read_only_dialect(sql, Dialect::ClickHouse).is_err(),
+                "`{sql}` must be rejected"
+            );
+        }
     }
 }

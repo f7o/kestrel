@@ -94,6 +94,8 @@ pub enum ServiceKind {
     Mssql,
     /// MySQL, MariaDB and other servers speaking the MySQL protocol.
     MySql,
+    /// ClickHouse analytics database.
+    ClickHouse,
     /// Kubernetes / Rancher cluster.
     Kubernetes,
     /// Redis.
@@ -110,10 +112,11 @@ pub enum ServiceKind {
 
 impl ServiceKind {
     /// Every supported service kind.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Postgres,
         Self::Mssql,
         Self::MySql,
+        Self::ClickHouse,
         Self::Kubernetes,
         Self::Redis,
         Self::RabbitMq,
@@ -128,6 +131,7 @@ impl ServiceKind {
             Self::Postgres => "PostgreSQL",
             Self::Mssql => "MSSQL",
             Self::MySql => "MySQL / MariaDB",
+            Self::ClickHouse => "ClickHouse",
             Self::Kubernetes => "Kubernetes",
             Self::Redis => "Redis",
             Self::RabbitMq => "RabbitMQ",
@@ -143,6 +147,7 @@ impl ServiceKind {
             Self::Postgres => Some(5432),
             Self::Mssql => Some(1433),
             Self::MySql => Some(3306),
+            Self::ClickHouse => Some(8123),
             Self::Kubernetes => None,
             Self::Redis => Some(6379),
             Self::RabbitMq => Some(15672),
@@ -159,7 +164,7 @@ impl ServiceKind {
     pub fn supports_tls_mode(&self) -> bool {
         matches!(
             *self,
-            Self::Postgres | Self::Mssql | Self::MySql | Self::MongoDb
+            Self::Postgres | Self::Mssql | Self::MySql | Self::ClickHouse | Self::MongoDb
         )
     }
 
@@ -184,10 +189,11 @@ impl ServiceKind {
 
     /// Whether a credentials profile may omit the password.
     ///
-    /// Redis servers may run without `requirepass`, and MongoDB supports unauthenticated
-    /// connections when no username is supplied, so both allow an empty password.
+    /// Redis servers may run without `requirepass`, MongoDB supports unauthenticated connections
+    /// when no username is supplied, and ClickHouse's default user commonly has no password, so
+    /// these kinds allow an empty password.
     pub fn allows_empty_password(self) -> bool {
-        matches!(self, Self::Redis | Self::MongoDb)
+        matches!(self, Self::Redis | Self::MongoDb | Self::ClickHouse)
     }
 
     /// Authentication methods this service kind accepts.
@@ -196,6 +202,7 @@ impl ServiceKind {
             Self::Postgres => &[AuthKind::Credentials],
             Self::Mssql => &[AuthKind::WindowsAuth, AuthKind::Credentials],
             Self::MySql => &[AuthKind::Credentials],
+            Self::ClickHouse => &[AuthKind::Credentials],
             Self::Kubernetes => &[AuthKind::Kubeconfig, AuthKind::ApiToken],
             Self::Redis => &[AuthKind::Credentials],
             Self::RabbitMq => &[AuthKind::Credentials],
@@ -886,12 +893,17 @@ mod tests {
 
     #[test]
     fn service_kinds_expose_ports_and_auth() {
-        assert_eq!(ServiceKind::ALL.len(), 9);
+        assert_eq!(ServiceKind::ALL.len(), 10);
         assert_eq!(ServiceKind::Postgres.default_port(), Some(5432));
         assert_eq!(ServiceKind::Mssql.default_port(), Some(1433));
         assert_eq!(ServiceKind::MySql.default_port(), Some(3306));
+        assert_eq!(ServiceKind::ClickHouse.default_port(), Some(8123));
         assert_eq!(
             ServiceKind::MySql.supported_auth(),
+            &[AuthKind::Credentials]
+        );
+        assert_eq!(
+            ServiceKind::ClickHouse.supported_auth(),
             &[AuthKind::Credentials]
         );
         assert_eq!(ServiceKind::Kubernetes.default_port(), None);
@@ -902,6 +914,7 @@ mod tests {
         assert_eq!(ServiceKind::MongoDb.default_port(), Some(27017));
         assert_eq!(ServiceKind::MongoDb.label(), "MongoDB");
         assert_eq!(ServiceKind::MySql.label(), "MySQL / MariaDB");
+        assert_eq!(ServiceKind::ClickHouse.label(), "ClickHouse");
 
         assert_eq!(
             ServiceKind::Postgres.supported_auth(),
@@ -1244,6 +1257,7 @@ mod tests {
         assert!(ServiceKind::Postgres.supports_tls_mode());
         assert!(ServiceKind::Mssql.supports_tls_mode());
         assert!(ServiceKind::MySql.supports_tls_mode());
+        assert!(ServiceKind::ClickHouse.supports_tls_mode());
         assert!(ServiceKind::MongoDb.supports_tls_mode());
         assert!(!ServiceKind::Kubernetes.supports_tls_mode());
         assert!(!ServiceKind::Redis.supports_tls_mode());
@@ -1264,11 +1278,14 @@ mod tests {
     }
 
     #[test]
-    fn allows_empty_password_for_redis_and_mongodb_only() {
+    fn allows_empty_password_for_redis_mongodb_and_clickhouse() {
         for kind in ServiceKind::ALL {
             assert_eq!(
                 kind.allows_empty_password(),
-                matches!(kind, ServiceKind::Redis | ServiceKind::MongoDb),
+                matches!(
+                    kind,
+                    ServiceKind::Redis | ServiceKind::MongoDb | ServiceKind::ClickHouse
+                ),
                 "{kind:?}"
             );
         }

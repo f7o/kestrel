@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- ClickHouse support over the HTTP interface: connect with TLS modes (`Prefer`, `Require`, `VerifyFull`) and an optional empty password, browse databases, tables, views, and columns, run one-statement SQL queries with typed result decoding, row limits, cancellation, timeouts, and a read-only SQL guard backed by ClickHouse's `readonly=2` setting. Copilot SQL tools support ClickHouse schema search and activity, and demo mode includes an `analytics-dev` ClickHouse connection.
 - SSH tunnel support for PostgreSQL, MySQL / MariaDB, SQL Server, and Redis: configure a bastion per connection with password, private key (with optional stored passphrase), or SSH agent authentication. Unknown host keys are confirmed on first use with their algorithm and SHA-256 fingerprint before being saved to Kestrel's managed `known_hosts`, and changed or revoked keys are refused. The connection dialog validates tunnel settings and tests connections with unsaved tunnel credentials, and the explorer marks tunneled connections with an `SSH` badge.
 - Redis and MongoDB: connect without a password. Redis profiles can use no `AUTH` password, and MongoDB profiles connect unauthenticated when the username is empty. Editing a profile can clear a previously saved password from the keyring.
 
