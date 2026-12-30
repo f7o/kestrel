@@ -556,8 +556,16 @@ fn check_postgres_statement(tokens: &[String]) -> CoreResult<()> {
 /// Applies the ClickHouse-specific token rules.
 fn check_clickhouse_statement(tokens: &[String]) -> CoreResult<()> {
     let first = tokens.first().map(String::as_str);
-    // `SHOW CREATE TABLE` is read-only even though it contains the `CREATE` keyword.
+    // `SHOW CREATE TABLE` is read-only even though it contains the `CREATE` keyword; every other
+    // forbidden keyword (such as `INTO` or `OUTFILE`) still rejects the statement.
     if first == Some("SHOW") {
+        if tokens.iter().skip(1).any(|token| {
+            token != "CREATE" && CLICKHOUSE_FORBIDDEN_KEYWORDS.contains(&token.as_str())
+        }) {
+            return Err(CoreError::ReadOnlyViolation(
+                "statement is not read-only".into(),
+            ));
+        }
         return Ok(());
     }
 
@@ -2045,6 +2053,7 @@ mod tests {
             "SELECT 1 -- ; DROP TABLE x",
             "SELECT '#not a comment' AS value",
             "SELECT $$not-a-dollar-quote$$",
+            "SELECT $tag$'DROP TABLE x'$tag$ AS value",
             "SHOW TABLES",
             "SHOW CREATE TABLE analytics.events",
             "DESCRIBE TABLE analytics.events",
@@ -2076,6 +2085,10 @@ mod tests {
             "ATTACH TABLE t",
             "DETACH TABLE t",
             "SELECT * INTO OUTFILE '/tmp/x' FROM t",
+            "SELECT $$'$$ INTO OUTFILE '/tmp/x' --'",
+            "SELECT $$'$$; DROP TABLE t --'",
+            "SELECT $tag$'$tag$ INTO OUTFILE '/tmp/x' --'",
+            "SHOW CREATE TABLE t INTO OUTFILE '/tmp/x'",
             "EXPLAIN ANALYZE SELECT 1",
             "SELECT 1; DROP TABLE t",
             "WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x",
@@ -2091,6 +2104,8 @@ mod tests {
     fn clickhouse_read_only_rejects_ambiguous_lexical_regions() {
         for sql in [
             "SELECT 'unterminated",
+            "SELECT $$unterminated",
+            "SELECT $tag$unterminated",
             "SELECT * FROM `unterminated",
             "SELECT 1 /* unterminated",
             "SELECT 1 /* outer /* inner */ */",

@@ -9,7 +9,7 @@ query cancellation, and Copilot SQL support.
 
 | Field | Behavior |
 | --- | --- |
-| **Host** | Host name, IPv4/IPv6 address, or an explicit `http://` / `https://` URL. An explicit URL may include a port and a base path (for example `https://clickhouse.internal/clickhouse`). |
+| **Host** | Host name, IPv4 address, bracketed IPv6 address (`[::1]`), or an explicit `http://` / `https://` URL. An explicit URL may include a port and a base path (for example `https://clickhouse.internal/clickhouse`). |
 | **Port** | Defaults to `8123` for HTTP. TLS modes that require HTTPS use `8443` when no explicit host port is given. An explicit port in the host URL always wins. |
 | **Username / Password** | Basic authentication. The password may be left empty for any username because ClickHouse's local `default` user commonly has no password. |
 | **Database** | Optional default database for queries and explorer metadata. Defaults to `default`. |

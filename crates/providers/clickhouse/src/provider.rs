@@ -454,8 +454,19 @@ fn has_explicit_format(sql: &str) -> bool {
     let mut tokens: Vec<FormatToken> = Vec::new();
     while index < sql.len() {
         if let Some(span) = scan_clickhouse_span(bytes, index) {
-            if span.kind != ClickHouseSpanKind::Comment && depth == 0 {
-                tokens.push(FormatToken::Other);
+            if depth == 0 {
+                match span.kind {
+                    ClickHouseSpanKind::Comment => {}
+                    ClickHouseSpanKind::QuotedIdent => {
+                        let content_end = span.end.saturating_sub(usize::from(span.closed));
+                        let content = sql
+                            .get(index + 1..content_end)
+                            .unwrap_or_default()
+                            .to_string();
+                        tokens.push(FormatToken::Word(content));
+                    }
+                    ClickHouseSpanKind::String => tokens.push(FormatToken::Other),
+                }
             }
             index = span.end;
             continue;
@@ -740,11 +751,14 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, CoreError::Unsupported(_)));
 
-        let error = provider
-            .execute(QueryRequest::new("SELECT * FROM t FORMAT JSON"))
-            .await
-            .unwrap_err();
-        assert!(matches!(error, CoreError::Unsupported(_)));
+        for sql in [
+            "SELECT * FROM t FORMAT JSON",
+            "SELECT * FROM t FORMAT `JSON`",
+            "SELECT * FROM t FORMAT \"JSON\"",
+        ] {
+            let error = provider.execute(QueryRequest::new(sql)).await.unwrap_err();
+            assert!(matches!(error, CoreError::Unsupported(_)), "{sql}: {error}");
+        }
 
         let error = provider
             .execute(QueryRequest::new("   "))

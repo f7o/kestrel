@@ -1546,6 +1546,8 @@ mod tests {
             "SELECT 1 # SLEEP(3)",
             "SELECT 1 -- comment\n",
             "SELECT 'a\\'b' AS s",
+            "SELECT $$'DROP TABLE x'$$ AS s",
+            "SELECT $tag$sleep(3)$tag$ AS s",
             "WITH totals AS (SELECT team_id, count() AS n FROM events GROUP BY team_id) SELECT * FROM totals",
         ] {
             check(sql).unwrap_or_else(|err| panic!("expected `{sql}` to be allowed, got {err}"));
@@ -1560,6 +1562,10 @@ mod tests {
             "SELECT 1 /* outer /* inner */ */",
             "UPDATE events SET value = 1",
             "SELECT file('/etc/passwd')",
+            "SELECT $$'$$, sleep(3) --'",
+            "SELECT $$'$$ AS x FROM secret_db.t --'",
+            "SELECT $tag$'$tag$ AS x FROM secret_db.t --'",
+            "SELECT $$unterminated",
             "SELECT * FROM events WHERE x = 'unterminated",
         ] {
             assert!(check(sql).is_err(), "expected `{sql}` to be rejected");

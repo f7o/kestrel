@@ -64,6 +64,54 @@ pub fn scan_clickhouse_span(bytes: &[u8], start: usize) -> Option<ClickHouseSpan
             ClickHouseSpanKind::QuotedIdent,
             false,
         )),
+        b'$' => dollar_quoted(bytes, start),
+        _ => None,
+    }
+}
+
+/// Scans a ClickHouse dollar-quoted string such as `$$...$$` or `$tag$...$tag$`.
+///
+/// A lone `$` (for example in `$1`) is not a dollar quote, so callers keep scanning it as code.
+fn dollar_quoted(bytes: &[u8], start: usize) -> Option<ClickHouseSpan> {
+    let delimiter_len = dollar_quote_delimiter_len(bytes, start)?;
+    let delimiter = &bytes[start..start + delimiter_len];
+    let mut index = start + delimiter_len;
+    while index + delimiter_len <= bytes.len() {
+        if &bytes[index..index + delimiter_len] == delimiter {
+            return Some(ClickHouseSpan {
+                kind: ClickHouseSpanKind::String,
+                end: index + delimiter_len,
+                closed: true,
+                ambiguous: false,
+            });
+        }
+        index += 1;
+    }
+    Some(ClickHouseSpan {
+        kind: ClickHouseSpanKind::String,
+        end: bytes.len(),
+        closed: false,
+        ambiguous: false,
+    })
+}
+
+fn dollar_quote_delimiter_len(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'$') {
+        return None;
+    }
+    match bytes.get(start + 1) {
+        Some(b'$') => Some(2),
+        Some(&next) if next.is_ascii_alphabetic() || next == b'_' => {
+            let mut index = start + 2;
+            while let Some(&current) = bytes.get(index) {
+                if current.is_ascii_alphanumeric() || current == b'_' {
+                    index += 1;
+                } else {
+                    break;
+                }
+            }
+            (bytes.get(index) == Some(&b'$')).then_some(index - start + 1)
+        }
         _ => None,
     }
 }
@@ -204,6 +252,9 @@ mod tests {
         assert_eq!(span("'it''s'", 0).end, 7);
         assert_eq!(span("`a``b`", 0).end, 6);
         assert_eq!(span("\"a\\\"b\"", 0).end, 6);
+        assert_eq!(span("$$hidden$$", 0).end, 10);
+        assert_eq!(span("$tag$hidden$tag$", 0).end, 16);
+        assert_eq!(span("$$'$$", 0).end, 5);
     }
 
     #[test]
@@ -218,6 +269,12 @@ mod tests {
 
         let string = span("'never closes", 0);
         assert!(!string.closed);
+
+        let dollar = span("$tag$never closes", 0);
+        assert_eq!(dollar.kind, ClickHouseSpanKind::String);
+        assert!(!dollar.closed);
+        assert!(scan_clickhouse_span(b"$1", 0).is_none());
+        assert!(scan_clickhouse_span(b"$", 0).is_none());
     }
 
     #[test]
