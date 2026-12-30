@@ -101,7 +101,8 @@ fn dollar_quote_delimiter_len(bytes: &[u8], start: usize) -> Option<usize> {
     }
     match bytes.get(start + 1) {
         Some(b'$') => Some(2),
-        Some(&next) if next.is_ascii_alphabetic() || next == b'_' => {
+        // ClickHouse accepts digit-starting tags such as `$1$` and `$123$`.
+        Some(&next) if next.is_ascii_alphanumeric() || next == b'_' => {
             let mut index = start + 2;
             while let Some(&current) = bytes.get(index) {
                 if current.is_ascii_alphanumeric() || current == b'_' {
@@ -255,6 +256,8 @@ mod tests {
         assert_eq!(span("$$hidden$$", 0).end, 10);
         assert_eq!(span("$tag$hidden$tag$", 0).end, 16);
         assert_eq!(span("$$'$$", 0).end, 5);
+        assert_eq!(span("$1$hidden$1$", 0).end, 12);
+        assert_eq!(span("$1a$hidden$1a$", 0).end, 14);
     }
 
     #[test]
@@ -275,6 +278,7 @@ mod tests {
         assert!(!dollar.closed);
         assert!(scan_clickhouse_span(b"$1", 0).is_none());
         assert!(scan_clickhouse_span(b"$", 0).is_none());
+        assert!(!span("$1$never closes", 0).closed);
     }
 
     #[test]

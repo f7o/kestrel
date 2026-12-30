@@ -1548,6 +1548,8 @@ mod tests {
             "SELECT 'a\\'b' AS s",
             "SELECT $$'DROP TABLE x'$$ AS s",
             "SELECT $tag$sleep(3)$tag$ AS s",
+            "SELECT $1$abc$1$ AS s",
+            "SELECT $123$abc$123$ AS s",
             "WITH totals AS (SELECT team_id, count() AS n FROM events GROUP BY team_id) SELECT * FROM totals",
         ] {
             check(sql).unwrap_or_else(|err| panic!("expected `{sql}` to be allowed, got {err}"));
@@ -1565,6 +1567,11 @@ mod tests {
             "SELECT $$'$$, sleep(3) --'",
             "SELECT $$'$$ AS x FROM secret_db.t --'",
             "SELECT $tag$'$tag$ AS x FROM secret_db.t --'",
+            "SELECT $1$'$1$ INTO OUTFILE '/tmp/x' --'",
+            "SELECT $1$'$1$; DROP TABLE t --'",
+            "SELECT $1$'$1$ AS x FROM secret_db.t --'",
+            "SELECT $1$'$1$, sleep(3) --'",
+            "SELECT $1$unterminated",
             "SELECT $$unterminated",
             "SELECT * FROM events WHERE x = 'unterminated",
         ] {

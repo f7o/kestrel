@@ -520,13 +520,24 @@ fn has_explicit_format(sql: &str) -> bool {
     while matches!(tokens.last(), Some(FormatToken::Punct(';'))) {
         tokens.pop();
     }
-    let Some(FormatToken::Word(_)) = tokens.last() else {
-        return false;
-    };
-    matches!(
-        tokens.get(tokens.len().saturating_sub(2)),
-        Some(FormatToken::Word(word)) if word.eq_ignore_ascii_case("FORMAT")
-    )
+    tokens.iter().enumerate().any(|(index, token)| {
+        let FormatToken::Word(word) = token else {
+            return false;
+        };
+        if !word.eq_ignore_ascii_case("FORMAT") {
+            return false;
+        }
+        let Some(FormatToken::Word(_)) = tokens.get(index + 1) else {
+            return false;
+        };
+        // The FORMAT clause ends the query, optionally followed by `SETTINGS ...`.
+        match tokens.get(index + 2) {
+            None | Some(FormatToken::Punct(';')) => true,
+            Some(FormatToken::Word(next)) => next.eq_ignore_ascii_case("SETTINGS"),
+            Some(FormatToken::Other) => false,
+            Some(FormatToken::Punct(_)) => false,
+        }
+    })
 }
 
 /// Maps a ClickHouse HTTP status and exception body to a [`CoreError`].
@@ -755,6 +766,7 @@ mod tests {
             "SELECT * FROM t FORMAT JSON",
             "SELECT * FROM t FORMAT `JSON`",
             "SELECT * FROM t FORMAT \"JSON\"",
+            "SELECT * FROM t FORMAT JSON SETTINGS max_threads=1",
         ] {
             let error = provider.execute(QueryRequest::new(sql)).await.unwrap_err();
             assert!(matches!(error, CoreError::Unsupported(_)), "{sql}: {error}");
