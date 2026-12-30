@@ -657,6 +657,16 @@ impl ConnectionFormData {
         if !uses_kubeconfig && host.is_empty() {
             errors.push(FieldError::new(FormField::Host, "Host is required."));
         }
+        if !uses_kubeconfig
+            && !host.is_empty()
+            && self.kind != ServiceKind::MongoDb
+            && (host.contains('?') || host.contains('#'))
+        {
+            errors.push(FieldError::new(
+                FormField::Host,
+                "Host must not contain '?' or '#'.",
+            ));
+        }
 
         let port = if self.kind == ServiceKind::MongoDb && mongo_uri::is_mongo_uri(host) {
             None

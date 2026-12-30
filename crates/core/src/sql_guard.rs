@@ -66,10 +66,42 @@ const CLICKHOUSE_ALLOWED_PREFIXES: &[&str] = &[
 /// is a normal read-only table qualifier; the prefix allowlist already rejects top-level `SYSTEM`
 /// administration statements.
 const CLICKHOUSE_FORBIDDEN_KEYWORDS: &[&str] = &[
-    "INSERT", "UPDATE", "DELETE", "REPLACE", "MERGE", "CREATE", "ALTER", "DROP", "TRUNCATE",
-    "OPTIMIZE", "KILL", "GRANT", "REVOKE", "SET", "RESET", "USE", "ATTACH", "DETACH", "RENAME",
-    "EXCHANGE", "MOVE", "BACKUP", "RESTORE", "BEGIN", "COMMIT", "ROLLBACK", "CALL", "WATCH",
-    "INTO", "OUTFILE",
+    "INSERT", "UPDATE", "DELETE", "MERGE", "CREATE", "ALTER", "DROP", "OPTIMIZE", "KILL", "GRANT",
+    "REVOKE", "SET", "RESET", "USE", "ATTACH", "DETACH", "RENAME", "EXCHANGE", "MOVE", "BACKUP",
+    "RESTORE", "BEGIN", "COMMIT", "ROLLBACK", "CALL", "WATCH", "INTO", "OUTFILE",
+];
+
+/// ClickHouse table functions that read external files, URLs or other services.
+const CLICKHOUSE_EXTERNAL_TABLE_FUNCTIONS: &[&str] = &[
+    "URL",
+    "URLCLUSTER",
+    "REMOTE",
+    "REMOTESECURE",
+    "FILE",
+    "S3",
+    "S3CLUSTER",
+    "GCS",
+    "AZUREBLOBSTORAGE",
+    "AZUREBLOBSTORAGECLUSTER",
+    "HDFS",
+    "HDFSCLUSTER",
+    "JDBC",
+    "ODBC",
+    "MYSQL",
+    "POSTGRESQL",
+    "MONGODB",
+    "REDIS",
+    "SQLITE",
+    "ICEBERG",
+    "ICEBERGCLUSTER",
+    "DELTALAKE",
+    "DELTALAKECLUSTER",
+    "HUDI",
+    "HUDICLUSTER",
+    "CLUSTER",
+    "CLUSTERALLREPLICAS",
+    "EXECUTABLE",
+    "INPUT",
 ];
 
 /// Keywords that must never appear as standalone tokens in a read-only MySQL statement.
@@ -508,7 +540,7 @@ fn check_script(cleaned: &str, dialect: Dialect) -> CoreResult<()> {
             Dialect::Postgres => check_postgres_statement(&tokens)?,
             Dialect::TSql => check_tsql_statement(&tokens)?,
             Dialect::MySql => check_mysql_statement(&tokens)?,
-            Dialect::ClickHouse => check_clickhouse_statement(&tokens)?,
+            Dialect::ClickHouse => check_clickhouse_statement(&tokens, statement)?,
         }
     }
 
@@ -554,14 +586,21 @@ fn check_postgres_statement(tokens: &[String]) -> CoreResult<()> {
 }
 
 /// Applies the ClickHouse-specific token rules.
-fn check_clickhouse_statement(tokens: &[String]) -> CoreResult<()> {
+fn check_clickhouse_statement(tokens: &[String], cleaned: &str) -> CoreResult<()> {
     let first = tokens.first().map(String::as_str);
+    let has_unsafe_clause =
+        clickhouse_has_settings_clause(cleaned) || clickhouse_has_external_table_function(cleaned);
+    let has_forbidden_keyword = |skip_create: bool| {
+        tokens.iter().skip(1).any(|token| {
+            !(skip_create && token == "CREATE")
+                && CLICKHOUSE_FORBIDDEN_KEYWORDS.contains(&token.as_str())
+        })
+    };
+
     // `SHOW CREATE TABLE` is read-only even though it contains the `CREATE` keyword; every other
     // forbidden keyword (such as `INTO` or `OUTFILE`) still rejects the statement.
     if first == Some("SHOW") {
-        if tokens.iter().skip(1).any(|token| {
-            token != "CREATE" && CLICKHOUSE_FORBIDDEN_KEYWORDS.contains(&token.as_str())
-        }) {
+        if has_unsafe_clause || has_forbidden_keyword(true) {
             return Err(CoreError::ReadOnlyViolation(
                 "statement is not read-only".into(),
             ));
@@ -571,17 +610,107 @@ fn check_clickhouse_statement(tokens: &[String]) -> CoreResult<()> {
 
     let explain_analyze = first == Some("EXPLAIN") && tokens.iter().any(|token| token == "ANALYZE");
 
-    if explain_analyze
-        || tokens
-            .iter()
-            .any(|token| CLICKHOUSE_FORBIDDEN_KEYWORDS.contains(&token.as_str()))
-    {
+    if explain_analyze || has_unsafe_clause || has_forbidden_keyword(false) {
         return Err(CoreError::ReadOnlyViolation(
             "statement is not read-only".into(),
         ));
     }
 
     Ok(())
+}
+
+fn is_clickhouse_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn next_clickhouse_word(sql: &str, mut index: usize) -> Option<(String, usize)> {
+    let bytes = sql.as_bytes();
+    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    let start = index;
+    while index < bytes.len() && is_clickhouse_word_byte(bytes[index]) {
+        index += 1;
+    }
+    (index > start).then(|| (sql[start..index].to_ascii_uppercase(), index))
+}
+
+/// Detects a ClickHouse `SETTINGS name = value` clause without blocking names like
+/// `system.settings` or a `settings` column.
+fn clickhouse_has_settings_clause(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if !is_clickhouse_word_byte(bytes[index]) {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < bytes.len() && is_clickhouse_word_byte(bytes[index]) {
+            index += 1;
+        }
+        let word = &sql[start..index];
+        if !word.eq_ignore_ascii_case("SETTINGS") {
+            continue;
+        }
+        if sql[..start]
+            .trim_end()
+            .chars()
+            .next_back()
+            .is_some_and(|previous| previous == '.')
+        {
+            continue;
+        }
+        let Some((_, next_end)) = next_clickhouse_word(sql, index) else {
+            continue;
+        };
+        let after_word = sql[next_end..].trim_start();
+        if after_word.starts_with('=') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detects calls to ClickHouse table functions that reach external files or services.
+fn clickhouse_has_external_table_function(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if !is_clickhouse_word_byte(bytes[index]) {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < bytes.len() && is_clickhouse_word_byte(bytes[index]) {
+            index += 1;
+        }
+        let word = &sql[start..index];
+        if word.eq_ignore_ascii_case("__QIDENT__") {
+            if sql[index..].trim_start().starts_with('(') {
+                return true;
+            }
+            continue;
+        }
+        if !CLICKHOUSE_EXTERNAL_TABLE_FUNCTIONS
+            .iter()
+            .any(|name| word.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
+        if sql[..start]
+            .trim_end()
+            .chars()
+            .next_back()
+            .is_some_and(|previous| previous == '.')
+        {
+            continue;
+        }
+        if sql[index..].trim_start().starts_with('(') {
+            return true;
+        }
+    }
+    false
 }
 
 /// Applies the MySQL-specific token rules.
@@ -2056,6 +2185,16 @@ mod tests {
             "SELECT $tag$'DROP TABLE x'$tag$ AS value",
             "SELECT $1$abc$1$ AS value",
             "SELECT $1a$'DROP TABLE x'$1a$ AS value",
+            "SELECT $a-b$'DROP TABLE x'$a-b$ AS value",
+            "SELECT 1 // line comment",
+            "SELECT 1 # line comment",
+            "SELECT replace(name, 'a', 'b') FROM t",
+            "SELECT * REPLACE (name AS alias) FROM t",
+            "SELECT * FROM system.settings",
+            "SELECT * FROM system.tables",
+            "SELECT `a\\`b` FROM t",
+            "SELECT `\\`'` FROM t",
+            "SELECT `drop` FROM t",
             "SHOW TABLES",
             "SHOW CREATE TABLE analytics.events",
             "DESCRIBE TABLE analytics.events",
@@ -2094,7 +2233,21 @@ mod tests {
             "SELECT $1$'$1$; DROP TABLE t --'",
             "SELECT $123$'$123$ INTO OUTFILE '/tmp/x' --'",
             "SELECT $1a$'$1a$ INTO OUTFILE '/tmp/x' --'",
+            "SELECT $a-b$'$a-b$ INTO OUTFILE '/tmp/x' --'",
+            "SELECT `\\`'` INTO OUTFILE '/tmp/x' --'",
+            "SELECT ‘x’ INTO OUTFILE '/tmp/x'",
+            "SELECT “x” INTO OUTFILE '/tmp/x'",
+            "--\rSELECT '\nDROP TABLE t --'",
+            "SELECT 1 // comment\n; DROP TABLE t",
+            "SELECT 1 SETTINGS max_result_rows = 0",
+            "SELECT * FROM t SETTINGS readonly = 0",
+            "SELECT * FROM url('http://example.com')",
+            "SELECT * FROM remote('host', db.t)",
+            "SELECT file('/etc/passwd')",
+            "SELECT `url`('http://example.com')",
+            "SELECT * FROM system.settings SETTINGS readonly = 0",
             "SHOW CREATE TABLE t INTO OUTFILE '/tmp/x'",
+            "SHOW CREATE TABLE t SETTINGS readonly = 0",
             "EXPLAIN ANALYZE SELECT 1",
             "SELECT 1; DROP TABLE t",
             "WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x",
@@ -2113,6 +2266,7 @@ mod tests {
             "SELECT $$unterminated",
             "SELECT $tag$unterminated",
             "SELECT $1$unterminated",
+            "SELECT $a-b$unterminated",
             "SELECT * FROM `unterminated",
             "SELECT 1 /* unterminated",
             "SELECT 1 /* outer /* inner */ */",

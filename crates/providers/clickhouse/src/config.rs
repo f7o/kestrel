@@ -91,6 +91,11 @@ impl ClickHouseConfig {
                 "host must not be empty".to_string(),
             ));
         }
+        if raw.contains('?') || raw.contains('#') {
+            return Err(CoreError::InvalidProfile(
+                "host must not contain a query string or fragment".to_string(),
+            ));
+        }
 
         let (explicit_scheme, remainder) = if raw
             .get(..8)
@@ -373,6 +378,12 @@ mod tests {
         assert!(ClickHouseConfig::from_profile(&profile, &secrets).is_err());
 
         profile.host = "ftp://clickhouse.internal".to_string();
+        assert!(ClickHouseConfig::from_profile(&profile, &secrets).is_err());
+
+        profile.host = "clickhouse.internal?password=leak".to_string();
+        assert!(ClickHouseConfig::from_profile(&profile, &secrets).is_err());
+
+        profile.host = "clickhouse.internal#fragment".to_string();
         assert!(ClickHouseConfig::from_profile(&profile, &secrets).is_err());
 
         profile.host = "   ".to_string();

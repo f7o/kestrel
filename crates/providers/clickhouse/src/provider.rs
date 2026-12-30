@@ -1,15 +1,16 @@
 //! ClickHouse HTTP provider implementation.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use kestrel_core::clickhouse_lex::{ClickHouseSpanKind, scan_clickhouse_span};
 use kestrel_core::{
     AuthMethod, CancellationToken, CellValue, ColumnMeta, ConnectionProfile, ConnectionProvider,
-    CoreError, CoreResult, Dialect, ProviderFactory, QueryRequest, SecretStore, ServiceKind,
-    SqlProvider, TableRef, TabularResult, select_preview_dialect, sql_guard,
+    CoreError, CoreResult, Dialect, ObjectColumn, ObjectDetails, ProviderFactory, QueryRequest,
+    SecretStore, ServiceKind, SqlProvider, TableRef, TabularResult, parse_object_name,
+    select_preview_dialect, sql_guard,
 };
 use kestrel_provider_http::{map_reqwest_error, reqwest};
 use uuid::Uuid;
@@ -26,6 +27,13 @@ pub const MAX_ROWS_LIMIT: usize = 100_000;
 const TEST_TIMEOUT: Duration = Duration::from_secs(15);
 const METADATA_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ERROR_BODY_CHARS: usize = 240;
+const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+const KILL_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
+
+const PROFILE_MODE_UNKNOWN: u8 = 0;
+const PROFILE_MODE_STANDARD: u8 = 1;
+const PROFILE_MODE_READONLY_ONE: u8 = 2;
+const PROFILE_MODE_READONLY_TWO: u8 = 3;
 
 /// ClickHouse connection backed by its HTTP interface.
 pub struct ClickHouseProvider {
@@ -35,6 +43,7 @@ pub struct ClickHouseProvider {
     client: reqwest::Client,
     closed: AtomicBool,
     shutdown: CancellationToken,
+    profile_mode: AtomicU8,
 }
 
 impl ClickHouseProvider {
@@ -48,6 +57,7 @@ impl ClickHouseProvider {
             client,
             closed: AtomicBool::new(false),
             shutdown: CancellationToken::new(),
+            profile_mode: AtomicU8::new(PROFILE_MODE_UNKNOWN),
         })
     }
 
@@ -88,29 +98,53 @@ impl ClickHouseProvider {
         Ok(result)
     }
 
-    async fn send(&self, spec: QuerySpec<'_>) -> CoreResult<RawResponse> {
-        self.ensure_open()?;
-
+    fn query_parameters(&self, spec: &QuerySpec<'_>, mode: u8) -> Vec<(String, String)> {
+        let reduced = mode == PROFILE_MODE_READONLY_ONE;
         let mut query: Vec<(String, String)> = vec![
             ("database".to_string(), self.config.database.clone()),
             ("default_format".to_string(), "JSONCompact".to_string()),
             (
-                "cancel_http_readonly_queries_on_client_close".to_string(),
+                "http_write_exception_in_output_format".to_string(),
                 "1".to_string(),
             ),
             (
-                "max_result_rows".to_string(),
-                spec.max_rows.saturating_add(1).to_string(),
+                "output_format_json_quote_64bit_integers".to_string(),
+                "1".to_string(),
             ),
-            ("result_overflow_mode".to_string(), "break".to_string()),
         ];
+        if !reduced {
+            query.extend([
+                (
+                    "cancel_http_readonly_queries_on_client_close".to_string(),
+                    "1".to_string(),
+                ),
+                (
+                    "max_result_rows".to_string(),
+                    spec.max_rows.saturating_add(1).to_string(),
+                ),
+                ("result_overflow_mode".to_string(), "break".to_string()),
+                (
+                    "output_format_json_quote_decimals".to_string(),
+                    "1".to_string(),
+                ),
+                (
+                    "output_format_json_quote_denormals".to_string(),
+                    "1".to_string(),
+                ),
+            ]);
+        }
         if spec.read_only {
-            query.push(("readonly".to_string(), "2".to_string()));
+            let readonly = if mode == PROFILE_MODE_READONLY_TWO {
+                "2"
+            } else {
+                "1"
+            };
+            query.push(("readonly".to_string(), readonly.to_string()));
         }
         if let Some(query_id) = spec.query_id {
             query.push(("query_id".to_string(), query_id.to_string()));
         }
-        if let Some(timeout) = spec.timeout {
+        if !reduced && let Some(timeout) = spec.timeout {
             query.push((
                 "max_execution_time".to_string(),
                 timeout.as_secs().max(1).to_string(),
@@ -119,7 +153,36 @@ impl ClickHouseProvider {
         for (name, value) in spec.params {
             query.push((format!("param_{name}"), (*value).to_string()));
         }
+        query
+    }
 
+    async fn send(&self, spec: QuerySpec<'_>) -> CoreResult<RawResponse> {
+        self.ensure_open()?;
+        let mode = self.profile_mode.load(Ordering::Acquire);
+        let response = self.send_once(&spec, mode).await?;
+        if response.status.is_success() {
+            if mode == PROFILE_MODE_UNKNOWN {
+                self.profile_mode
+                    .store(PROFILE_MODE_STANDARD, Ordering::Release);
+            }
+            return Ok(response);
+        }
+        if let Some(profile_mode) = readonly_profile_hint(response.status, &response.body)
+            && profile_mode != mode
+            && (spec.read_only || profile_mode == PROFILE_MODE_READONLY_ONE)
+        {
+            let retry = self.send_once(&spec, profile_mode).await?;
+            if retry.status.is_success() {
+                self.profile_mode.store(profile_mode, Ordering::Release);
+                return Ok(retry);
+            }
+            return Err(map_clickhouse_error(retry.status, &retry.body));
+        }
+        Err(map_clickhouse_error(response.status, &response.body))
+    }
+
+    async fn send_once(&self, spec: &QuerySpec<'_>, mode: u8) -> CoreResult<RawResponse> {
+        let query = self.query_parameters(spec, mode);
         let client = self.client.clone();
         let base_url = self.config.base_url.clone();
         let host_header = self.config.host_header.clone();
@@ -137,14 +200,20 @@ impl ClickHouseProvider {
             if let Some(auth) = auth {
                 builder = auth.apply(builder);
             }
-            let response = builder.send().await.map_err(map_reqwest_error)?;
+            let mut response = builder.send().await.map_err(map_reqwest_error)?;
             let status = response.status();
             let summary = response
                 .headers()
                 .get("x-clickhouse-summary")
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_string);
-            let body = response.text().await.map_err(map_reqwest_error)?;
+            let mut body_bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(map_reqwest_error)? {
+                append_response_chunk(&mut body_bytes, &chunk, MAX_RESPONSE_BYTES)?;
+            }
+            let body = String::from_utf8(body_bytes).map_err(|_| {
+                CoreError::Provider("ClickHouse response is not valid UTF-8".to_string())
+            })?;
             Ok::<RawResponse, CoreError>(RawResponse {
                 status,
                 body,
@@ -153,7 +222,7 @@ impl ClickHouseProvider {
         };
         tokio::pin!(request_future);
 
-        let response = match spec.timeout {
+        let result = match spec.timeout {
             Some(timeout) => tokio::select! {
                 biased;
                 _ = wait_cancelled(cancel.as_ref(), &self.shutdown) => {
@@ -171,12 +240,75 @@ impl ClickHouseProvider {
                 }
                 result = &mut request_future => result,
             },
-        }?;
-
-        if !response.status.is_success() {
-            return Err(map_clickhouse_error(response.status, &response.body));
+        };
+        match result {
+            Ok(response) => Ok(response),
+            Err(error) => {
+                if !spec.read_only
+                    && matches!(
+                        error,
+                        CoreError::Cancelled | CoreError::Timeout | CoreError::Connection(_)
+                    )
+                    && let Some(query_id) = spec.query_id
+                {
+                    self.spawn_kill_query(query_id);
+                }
+                Err(error)
+            }
         }
-        Ok(response)
+    }
+
+    fn spawn_kill_query(&self, query_id: &str) {
+        let client = self.client.clone();
+        let base_url = self.config.base_url.clone();
+        let host_header = self.config.host_header.clone();
+        let auth = self.config.auth.clone();
+        let sql = format!(
+            "KILL QUERY WHERE query_id = '{}'",
+            query_id.replace('\'', "''")
+        );
+        let query = vec![
+            ("database".to_string(), self.config.database.clone()),
+            ("query_id".to_string(), format!("kill-{}", Uuid::new_v4())),
+        ];
+        tokio::spawn(async move {
+            let future = async move {
+                let mut builder = client
+                    .post(&base_url)
+                    .query(&query)
+                    .header(reqwest::header::HOST, host_header)
+                    .header(reqwest::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                    .body(sql);
+                if let Some(auth) = auth {
+                    builder = auth.apply(builder);
+                }
+                let _ = builder.send().await;
+            };
+            let _ = tokio::time::timeout(KILL_QUERY_TIMEOUT, future).await;
+        });
+    }
+}
+
+fn append_response_chunk(body: &mut Vec<u8>, chunk: &[u8], limit: usize) -> CoreResult<()> {
+    if body.len().saturating_add(chunk.len()) > limit {
+        return Err(CoreError::Provider(format!(
+            "ClickHouse response exceeds the {limit} byte limit"
+        )));
+    }
+    body.extend_from_slice(chunk);
+    Ok(())
+}
+
+fn readonly_profile_hint(_status: reqwest::StatusCode, body: &str) -> Option<u8> {
+    if parse_clickhouse_code(body) != Some(164) {
+        return None;
+    }
+    if body.contains("Cannot modify 'readonly' setting") {
+        Some(PROFILE_MODE_READONLY_TWO)
+    } else if body.contains("Cannot modify '") {
+        Some(PROFILE_MODE_READONLY_ONE)
+    } else {
+        None
     }
 }
 
@@ -333,6 +465,49 @@ impl SqlProvider for ClickHouseProvider {
             });
         }
         Ok(columns)
+    }
+
+    async fn describe_object(&self, name: &str) -> CoreResult<ObjectDetails> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::Query(
+                "Object name must not be empty".to_string(),
+            ));
+        }
+        let parts = parse_object_name(trimmed, Dialect::ClickHouse)
+            .ok_or_else(|| CoreError::Query(format!("Invalid object name: {name}")))?;
+        let (schema, table) = match parts.as_slice() {
+            [table] => (self.config.database.clone(), table.clone()),
+            [schema, table] => (schema.clone(), table.clone()),
+            _ => return Err(CoreError::Query(format!("Invalid object name: {name}"))),
+        };
+        let tables = self.list_tables(Some(&schema)).await?;
+        let table_ref = tables
+            .into_iter()
+            .find(|candidate| candidate.name == table)
+            .ok_or_else(|| CoreError::Query(format!("Object not found: {name}")))?;
+        let columns = self.describe_table(&table_ref).await?;
+        Ok(ObjectDetails {
+            schema,
+            name: table_ref.name,
+            kind: table_ref.kind,
+            columns: columns
+                .into_iter()
+                .map(|column| ObjectColumn {
+                    name: column.name,
+                    sql_type: column.type_name.unwrap_or_default(),
+                    nullable: column.nullable.unwrap_or(false),
+                    default: None,
+                    identity: false,
+                    is_pk: false,
+                })
+                .collect(),
+            indexes: Vec::new(),
+            foreign_keys: Vec::new(),
+            referenced_by: Vec::new(),
+            row_estimate: table_ref.row_estimate,
+            triggers: Vec::new(),
+        })
     }
 
     async fn execute(&self, request: QueryRequest) -> CoreResult<TabularResult> {
@@ -527,9 +702,26 @@ fn has_explicit_format(sql: &str) -> bool {
         if !word.eq_ignore_ascii_case("FORMAT") {
             return false;
         }
-        let Some(FormatToken::Word(_)) = tokens.get(index + 1) else {
+        let Some(FormatToken::Word(format_name)) = tokens.get(index + 1) else {
             return false;
         };
+        if matches!(
+            format_name.to_ascii_uppercase().as_str(),
+            "AS" | "FROM"
+                | "GROUP"
+                | "HAVING"
+                | "INTO"
+                | "JOIN"
+                | "LIMIT"
+                | "ON"
+                | "ORDER"
+                | "SELECT"
+                | "SETTINGS"
+                | "UNION"
+                | "WHERE"
+        ) {
+            return false;
+        }
         // The FORMAT clause ends the query, optionally followed by `SETTINGS ...`.
         match tokens.get(index + 2) {
             None | Some(FormatToken::Punct(';')) => true,
@@ -818,10 +1010,110 @@ mod tests {
         assert_eq!(result.rows.len(), 2);
         assert!(!result.truncated);
         let request = mock.handle.await.unwrap();
-        assert!(request.contains("readonly=2"));
+        assert!(request.contains("readonly=1"));
         assert!(request.contains("default_format=JSONCompact"));
         assert!(request.contains("max_result_rows=3"));
         assert!(request.contains("result_overflow_mode=break"));
+        assert!(request.contains("http_write_exception_in_output_format=1"));
+        assert!(request.contains("output_format_json_quote_decimals=1"));
+        assert!(request.contains("output_format_json_quote_64bit_integers=1"));
+        assert!(request.contains("output_format_json_quote_denormals=1"));
+    }
+
+    #[test]
+    fn explicit_format_detection_avoids_column_names() {
+        assert!(has_explicit_format("SELECT 1 FORMAT JSON"));
+        assert!(has_explicit_format("SELECT 1 FORMAT `JSON`"));
+        assert!(has_explicit_format(
+            "SELECT 1 FORMAT JSON SETTINGS max_threads=1"
+        ));
+        assert!(!has_explicit_format("SELECT format FROM settings"));
+        assert!(!has_explicit_format("SELECT format AS settings FROM t"));
+        assert!(!has_explicit_format("SELECT formatDateTime(now()) FROM t"));
+    }
+
+    #[test]
+    fn classifies_readonly_profile_fallback_errors() {
+        let readonly_setting = reqwest::StatusCode::INTERNAL_SERVER_ERROR;
+        assert_eq!(
+            readonly_profile_hint(
+                readonly_setting,
+                "Code: 164. DB::Exception: Cannot modify 'readonly' setting in readonly mode.",
+            ),
+            Some(PROFILE_MODE_READONLY_TWO)
+        );
+        assert_eq!(
+            readonly_profile_hint(
+                readonly_setting,
+                "Code: 164. DB::Exception: Cannot modify 'max_result_rows' setting in readonly mode.",
+            ),
+            Some(PROFILE_MODE_READONLY_ONE)
+        );
+        assert_eq!(
+            readonly_profile_hint(
+                readonly_setting,
+                "Code: 164. DB::Exception: Cannot execute query in readonly mode.",
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn query_parameters_adapt_to_readonly_profile_modes() {
+        let profile = make_profile("clickhouse.internal");
+        let provider = open_provider(&profile).await;
+        let spec = QuerySpec {
+            sql: "SELECT 1",
+            params: &[],
+            read_only: true,
+            max_rows: 9,
+            query_id: Some("qid"),
+            timeout: Some(Duration::from_secs(4)),
+            cancel: None,
+        };
+        fn value<'a>(query: &'a [(String, String)], name: &str) -> Option<&'a str> {
+            query
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        }
+
+        let standard = provider.query_parameters(&spec, PROFILE_MODE_UNKNOWN);
+        assert_eq!(value(&standard, "readonly"), Some("1"));
+        assert_eq!(value(&standard, "max_result_rows"), Some("10"));
+        assert_eq!(value(&standard, "max_execution_time"), Some("4"));
+
+        let profile_two = provider.query_parameters(&spec, PROFILE_MODE_READONLY_TWO);
+        assert_eq!(value(&profile_two, "readonly"), Some("2"));
+        assert_eq!(value(&profile_two, "max_result_rows"), Some("10"));
+
+        let profile_one = provider.query_parameters(&spec, PROFILE_MODE_READONLY_ONE);
+        assert_eq!(value(&profile_one, "readonly"), Some("1"));
+        assert_eq!(value(&profile_one, "default_format"), Some("JSONCompact"));
+        assert_eq!(
+            value(&profile_one, "http_write_exception_in_output_format"),
+            Some("1")
+        );
+        assert_eq!(value(&profile_one, "max_result_rows"), None);
+        assert_eq!(value(&profile_one, "result_overflow_mode"), None);
+        assert_eq!(value(&profile_one, "max_execution_time"), None);
+
+        let writable = QuerySpec {
+            read_only: false,
+            ..spec
+        };
+        let writable_params = provider.query_parameters(&writable, PROFILE_MODE_UNKNOWN);
+        assert_eq!(value(&writable_params, "readonly"), None);
+    }
+
+    #[test]
+    fn caps_response_chunks() {
+        let mut body = Vec::new();
+        append_response_chunk(&mut body, b"abc", 3).unwrap();
+        assert_eq!(body, b"abc");
+        let error = append_response_chunk(&mut body, b"d", 3).unwrap_err();
+        assert!(matches!(error, CoreError::Provider(_)), "{error}");
+        assert_eq!(body, b"abc");
     }
 
     #[tokio::test]

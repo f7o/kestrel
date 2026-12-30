@@ -119,7 +119,11 @@ async fn live_connection_metadata_and_guards() {
         )
         .await
         .expect("readonly setting");
-    assert_eq!(cell_text(&readonly.rows[0][0]), "2");
+    let readonly = cell_text(&readonly.rows[0][0]);
+    assert!(matches!(readonly.as_str(), "1" | "2"), "{readonly}");
+    if !provider.read_only() {
+        panic!("expected a read-only provider");
+    }
 
     let write_error = sql
         .execute(

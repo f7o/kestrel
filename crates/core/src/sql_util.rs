@@ -44,9 +44,9 @@ pub fn quote_mysql_ident(ident: &str) -> String {
     format!("`{}`", ident.replace('`', "``"))
 }
 
-/// Quotes a ClickHouse identifier with backticks, doubling embedded backticks.
+/// Quotes a ClickHouse identifier with backticks, escaping backslashes and doubling backticks.
 pub fn quote_clickhouse_ident(ident: &str) -> String {
-    format!("`{}`", ident.replace('`', "``"))
+    format!("`{}`", ident.replace('\\', "\\\\").replace('`', "``"))
 }
 
 /// Builds `SELECT * FROM <table> LIMIT <limit>` with quoted identifiers.
@@ -79,7 +79,7 @@ pub fn select_preview_dialect(table: &TableRef, limit: usize, dialect: Dialect) 
                 quote_tsql_ident(&table.name)
             ),
         },
-        Dialect::MySql | Dialect::ClickHouse => match &table.schema {
+        Dialect::MySql => match &table.schema {
             Some(schema) => format!(
                 "SELECT * FROM {}.{} LIMIT {limit}",
                 quote_mysql_ident(schema),
@@ -88,6 +88,17 @@ pub fn select_preview_dialect(table: &TableRef, limit: usize, dialect: Dialect) 
             None => format!(
                 "SELECT * FROM {} LIMIT {limit}",
                 quote_mysql_ident(&table.name)
+            ),
+        },
+        Dialect::ClickHouse => match &table.schema {
+            Some(schema) => format!(
+                "SELECT * FROM {}.{} LIMIT {limit}",
+                quote_clickhouse_ident(schema),
+                quote_clickhouse_ident(&table.name)
+            ),
+            None => format!(
+                "SELECT * FROM {} LIMIT {limit}",
+                quote_clickhouse_ident(&table.name)
             ),
         },
     }
@@ -241,7 +252,7 @@ pub fn identifier_at(
         if dialect == Dialect::ClickHouse
             && let Some(span) = scan_clickhouse_span(bytes, index)
         {
-            if span.kind == ClickHouseSpanKind::QuotedIdent && span.closed {
+            if span.kind == ClickHouseSpanKind::QuotedIdent && span.closed && !span.ambiguous {
                 tokens.push(IdentToken {
                     start: index,
                     end: span.end,
@@ -770,9 +781,19 @@ mod tests {
     #[test]
     fn clickhouse_previews_and_names_preserve_case_and_accept_both_quotes() {
         assert_eq!(quote_clickhouse_ident("we`ird"), "`we``ird`");
+        assert_eq!(quote_clickhouse_ident("we\\ird"), "`we\\\\ird`");
+        assert_eq!(quote_clickhouse_ident("we\\`ird"), "`we\\\\``ird`");
         assert_eq!(
             select_preview_dialect(&table(Some("analytics"), "Events"), 25, Dialect::ClickHouse),
             "SELECT * FROM `analytics`.`Events` LIMIT 25"
+        );
+        assert_eq!(
+            select_preview_dialect(
+                &table(Some("an\\`alytics"), "E\\`vents"),
+                5,
+                Dialect::ClickHouse
+            ),
+            "SELECT * FROM `an\\\\``alytics`.`E\\\\``vents` LIMIT 5"
         );
         assert_eq!(
             parse_object_name("Analytics.`or``der`;", Dialect::ClickHouse),

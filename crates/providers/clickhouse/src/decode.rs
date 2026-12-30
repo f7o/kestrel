@@ -12,6 +12,8 @@ struct JsonCompact {
     meta: Vec<JsonMeta>,
     #[serde(default)]
     data: Vec<Vec<Value>>,
+    #[serde(default)]
+    exception: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -37,6 +39,18 @@ pub fn decode_json_compact(body: &str, max_rows: usize) -> CoreResult<DecodedRes
     let parsed: JsonCompact = serde_json::from_str(body).map_err(|error| {
         CoreError::Provider(format!("invalid ClickHouse JSONCompact response: {error}"))
     })?;
+
+    if let Some(exception) = parsed
+        .exception
+        .as_deref()
+        .map(str::trim)
+        .filter(|exception| !exception.is_empty())
+    {
+        return Err(CoreError::Query(format!(
+            "ClickHouse reported an exception in a successful response: {}",
+            truncate_exception(exception)
+        )));
+    }
 
     let columns: Vec<ColumnMeta> = parsed
         .meta
@@ -218,6 +232,16 @@ fn decode_value(value: &Value, type_name: &str) -> CellValue {
     }
 }
 
+fn truncate_exception(exception: &str) -> String {
+    let collapsed = exception.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= 240 {
+        return collapsed;
+    }
+    let mut snippet: String = collapsed.chars().take(239).collect();
+    snippet.push('…');
+    snippet
+}
+
 fn value_text(value: &Value) -> Arc<str> {
     match value {
         Value::String(text) => Arc::from(text.as_str()),
@@ -311,6 +335,24 @@ mod tests {
         let result = decode_json_compact(body, 3).unwrap();
         assert_eq!(result.rows.len(), 3);
         assert!(!result.truncated);
+    }
+
+    #[test]
+    fn rejects_json_compact_responses_with_an_exception() {
+        let body = r#"{
+            "meta": [{"name": "n", "type": "UInt8"}],
+            "data": [[1]],
+            "exception": "Code: 241. DB::Exception: Memory limit exceeded"
+        }"#;
+        let error = decode_json_compact(body, 10).unwrap_err();
+        assert!(matches!(error, CoreError::Query(_)), "{error}");
+        assert!(
+            error.to_string().contains("Memory limit exceeded"),
+            "{error}"
+        );
+
+        let body = r#"{"meta": [{"name": "n", "type": "UInt8"}], "data": [[1]], "exception": ""}"#;
+        assert!(decode_json_compact(body, 10).is_ok());
     }
 
     #[test]

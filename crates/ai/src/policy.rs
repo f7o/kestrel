@@ -167,11 +167,12 @@ pub(crate) fn validate_probe_sql(sql: &str, dialect: Dialect) -> Result<(), Stri
     validate_qualified_names(&tokens)?;
     match dialect {
         Dialect::MySql => {
-            validate_unqualified_table_names(&tokens, &["information_schema"], "MySQL")?
+            validate_unqualified_table_names(&tokens, &["information_schema"], None, "MySQL")?
         }
         Dialect::ClickHouse => validate_unqualified_table_names(
             &tokens,
-            &["system", "information_schema"],
+            &["system"],
+            Some(CLICKHOUSE_SAFE_SYSTEM_TABLES),
             "ClickHouse",
         )?,
         _ => {}
@@ -213,14 +214,41 @@ fn validate_qualified_names(tokens: &[Token]) -> Result<(), String> {
     Ok(())
 }
 
+/// ClickHouse system tables that Copilot probes may read.
+///
+/// Query/event log tables (`query_log`, `processes`, `session_log`, ...) can contain SQL text and
+/// values from other databases, so they are intentionally absent.
+const CLICKHOUSE_SAFE_SYSTEM_TABLES: &[&str] = &[
+    "TABLES",
+    "COLUMNS",
+    "DATABASES",
+    "PARTS",
+    "PARTITIONS",
+    "DICTIONARIES",
+    "FUNCTIONS",
+    "SETTINGS",
+    "FORMATS",
+    "DATA_TYPE_FAMILIES",
+    "ENGINES",
+    "TABLE_ENGINES",
+    "MERGERTREE_SETTINGS",
+    "USERS",
+    "ROLES",
+    "QUOTAS",
+    "ROW_POLICIES",
+    "GRANTS",
+];
+
 /// Rejects table references that leave the active database in engines without a schema level.
 ///
 /// MySQL and ClickHouse have no schema level, so a two-part table name already leaves the active
 /// database, which is what the three-part rule prevents for the other dialects. Two-part column
-/// names such as `orders.id` stay allowed, and so is the metadata schemas in `metadata_schemas`.
+/// names such as `orders.id` stay allowed, and so are the metadata schemas in `metadata_schemas`;
+/// when `allowed_tables` is set, metadata tables outside that allowlist are rejected too.
 fn validate_unqualified_table_names(
     tokens: &[Token],
     metadata_schemas: &[&str],
+    allowed_tables: Option<&[&str]>,
     dialect_name: &str,
 ) -> Result<(), String> {
     /// Parsing state of one parenthesis level.
@@ -232,15 +260,29 @@ fn validate_unqualified_table_names(
     }
 
     let mut outer = Vec::new();
-    let mut level = Level::default();
+    let mut level = Level {
+        // Probes start with SELECT or WITH. Starting in select mode also lets ClickHouse
+        // `WITH ... FROM ... SELECT ...` and parenthesized `(FROM ...)` queries be checked.
+        in_select: true,
+        ..Level::default()
+    };
     let mut index = 0usize;
     while let Some(token) = tokens.get(index) {
         index += 1;
         match token.kind {
             TokenKind::LParen => {
+                let previous = index.checked_sub(2).and_then(|before| tokens.get(before));
+                let is_from_function = previous.is_some_and(|previous| {
+                    previous.kind == TokenKind::Ident
+                        && !previous.quoted
+                        && matches!(
+                            previous.text.to_ascii_uppercase().as_str(),
+                            "EXTRACT" | "TRIM" | "SUBSTRING" | "POSITION" | "OVERLAY"
+                        )
+                });
                 outer.push(level);
                 level = Level {
-                    in_select: false,
+                    in_select: level.in_select && !is_from_function,
                     in_from: level.expects_table,
                     expects_table: level.expects_table,
                 };
@@ -281,6 +323,17 @@ fn validate_unqualified_table_names(
                     level.expects_table = true;
                     continue;
                 }
+                // `WHERE id IN database.table` names a table after IN; expressions after IN are
+                // parenthesized and handled without treating their columns as table names.
+                "IN" => {
+                    if tokens
+                        .get(index)
+                        .is_some_and(|next| next.kind == TokenKind::Ident)
+                    {
+                        level.expects_table = true;
+                    }
+                    continue;
+                }
                 // The index hint `USE INDEX FOR ORDER BY (...)` does not end the table list.
                 "GROUP" | "ORDER"
                     if previous.is_some_and(|token| {
@@ -315,8 +368,31 @@ fn validate_unqualified_table_names(
                 token.text
             ));
         }
+        if qualified && let Some(allowed) = allowed_tables {
+            let table = tokens
+                .get(index + 1)
+                .map(|next| next.text.as_str())
+                .unwrap_or_default();
+            if !allowed
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(table))
+            {
+                return Err(format!(
+                    "`{}.{table}` is not an allowed metadata table in {dialect_name} read-only \
+                     SQL probes",
+                    token.text
+                ));
+            }
+        }
     }
     Ok(())
+}
+
+fn is_clickhouse_whitespace(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{180E}' | '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}'
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -375,7 +451,9 @@ fn tokenize(sql: &str, dialect: Dialect) -> Vec<Token> {
             index = offsets.partition_point(|offset| *offset < end);
             continue;
         }
-        if current.is_whitespace() {
+        if current.is_whitespace()
+            || (dialect == Dialect::ClickHouse && is_clickhouse_whitespace(current))
+        {
             index += 1;
             continue;
         }
@@ -1542,7 +1620,12 @@ mod tests {
             "SELECT id, `name` FROM events WHERE id = 1",
             "SELECT count(), uniq(user_id), toStartOfHour(ts) FROM events GROUP BY toStartOfHour(ts)",
             "SELECT * FROM system.tables WHERE database = currentDatabase()",
+            "SELECT * FROM system.columns WHERE database = currentDatabase()",
+            "SELECT * FROM system.parts LIMIT 10",
+            "SELECT * FROM system.settings",
             "SELECT * FROM \"events\" LIMIT 10",
+            "SELECT * FROM events WHERE id IN (other_alias.id, 2)",
+            "SELECT EXTRACT(YEAR FROM events.created_at) FROM events",
             "SELECT 1 # SLEEP(3)",
             "SELECT 1 -- comment\n",
             "SELECT 'a\\'b' AS s",
@@ -1550,6 +1633,8 @@ mod tests {
             "SELECT $tag$sleep(3)$tag$ AS s",
             "SELECT $1$abc$1$ AS s",
             "SELECT $123$abc$123$ AS s",
+            "SELECT $a-b$'sleep(3)'$a-b$ AS s",
+            "SELECT 1 // SLEEP(3)",
             "WITH totals AS (SELECT team_id, count() AS n FROM events GROUP BY team_id) SELECT * FROM totals",
         ] {
             check(sql).unwrap_or_else(|err| panic!("expected `{sql}` to be allowed, got {err}"));
@@ -1557,6 +1642,14 @@ mod tests {
         for sql in [
             "SELECT * FROM other.events",
             "SELECT * FROM `other` . `events`",
+            "SELECT * FROM events WHERE id IN other.events",
+            "WITH 1 AS y FROM other.events SELECT y",
+            "SELECT (FROM other.events SELECT max(id))",
+            "SELECT * FROM system.query_log",
+            "SELECT * FROM system.processes",
+            "SELECT url\u{200B}('http://example.com')",
+            "SELECT * FROM secret_db\u{200B}.events",
+            "SELECT * FROM secret_db\u{FEFF}.events",
             "SELECT 1; SELECT 2",
             "SELECT * FROM events INTO OUTFILE '/tmp/x'",
             "SELECT sleep(3)",
@@ -1571,8 +1664,13 @@ mod tests {
             "SELECT $1$'$1$; DROP TABLE t --'",
             "SELECT $1$'$1$ AS x FROM secret_db.t --'",
             "SELECT $1$'$1$, sleep(3) --'",
+            "SELECT $a-b$'$a-b$ AS x FROM secret_db.t --'",
+            "SELECT $a-b$'$a-b$, sleep(3) --'",
             "SELECT $1$unterminated",
             "SELECT $$unterminated",
+            "SELECT ‘x’ INTO OUTFILE '/tmp/x'",
+            "SELECT “x” INTO OUTFILE '/tmp/x'",
+            "SELECT 1 // comment\n; SELECT 2",
             "SELECT * FROM events WHERE x = 'unterminated",
         ] {
             assert!(check(sql).is_err(), "expected `{sql}` to be rejected");

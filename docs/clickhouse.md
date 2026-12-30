@@ -9,12 +9,12 @@ query cancellation, and Copilot SQL support.
 
 | Field | Behavior |
 | --- | --- |
-| **Host** | Host name, IPv4 address, bracketed IPv6 address (`[::1]`), or an explicit `http://` / `https://` URL. An explicit URL may include a port and a base path (for example `https://clickhouse.internal/clickhouse`). |
+| **Host** | Host name, IPv4 address, bracketed IPv6 address (`[::1]`), or an explicit `http://` / `https://` URL. An explicit URL may include a port and a base path (for example `https://clickhouse.internal/clickhouse`). Query strings (`?`) and fragments (`#`) are rejected. |
 | **Port** | Defaults to `8123` for HTTP. TLS modes that require HTTPS use `8443` when no explicit host port is given. An explicit port in the host URL always wins. |
 | **Username / Password** | Basic authentication. The password may be left empty for any username because ClickHouse's local `default` user commonly has no password. |
 | **Database** | Optional default database for queries and explorer metadata. Defaults to `default`. |
 | **TLS mode** | `Prefer` and `Disable` use `http://`; `Require` uses `https://` without certificate verification; `VerifyFull` uses `https://` with certificate and host name verification. `Disable` with an explicit `https://` host is rejected, as is `Require`/`VerifyFull` with an explicit `http://` host. |
-| **Read-only** | Enforces the ClickHouse read-only guard in Kestrel and sends the server-side `readonly=2` HTTP setting for read-only requests. |
+| **Read-only** | Enforces the ClickHouse read-only guard in Kestrel and sends the server-side `readonly=1` HTTP setting for read-only requests. Profiles whose server user is already `readonly=2` fall back to `readonly=2`; profiles locked to `readonly=1` omit settings the server refuses to change. |
 
 To use HTTPS on a non-8443 port, include the port in the host URL (for example
 `https://clickhouse.internal:8123`).
@@ -34,20 +34,26 @@ To use HTTPS on a non-8443 port, include the port in the host URL (for example
   (view and materialized-view engines are reported as views), and describes columns from
   `system.columns`, including nullability derived from `Nullable(...)`.
 - **SQL console**: runs one statement per request against the HTTP interface with
-  `default_format=JSONCompact`, decodes structured columns and rows, supports row limits
-  (`max_result_rows` + `result_overflow_mode=break`, reported as truncated results), and maps
-  ClickHouse error codes and HTTP statuses to Kestrel errors.
+  `default_format=JSONCompact` and JSON output options that quote decimals, 64-bit integers and
+  denormals for lossless decoding. Supports row limits (`max_result_rows` +
+  `result_overflow_mode=break`, reported as truncated results), surfaces mid-stream exceptions
+  from HTTP 200 responses, caps response bodies at 64 MiB, and maps ClickHouse error codes and
+  HTTP statuses to Kestrel errors.
 - **Types**: decodes `Nullable`, `LowCardinality`, `SimpleAggregateFunction`, booleans, signed and
   unsigned integers (including 64/128/256-bit values), floats, decimals, strings, dates/times,
   UUID/IP/enum values, and JSON-rendered `Array`/`Tuple`/`Map`/`Nested` values without panicking
   on malformed data.
 - **Cancellation and timeouts**: closing the HTTP request cancels read-only ClickHouse queries
-  server-side (`cancel_http_readonly_queries_on_client_close=1`). `disconnect` cancels in-flight
-  work and rejects further queries.
+  server-side (`cancel_http_readonly_queries_on_client_close=1`). On writable connections the
+  provider also sends a best-effort `KILL QUERY WHERE query_id = ...` request using the generated
+  query id; cancellation is not guaranteed if the user lacks `KILL QUERY` permission. `disconnect`
+  cancels in-flight work and rejects further queries.
 - **Read-only mode**: two layers. Kestrel's ClickHouse SQL guard rejects writes, DDL, admin
-  statements, `EXPLAIN ANALYZE`, `INTO OUTFILE`, and multi-statement scripts before any network
-  I/O; read-only requests also carry the ClickHouse `readonly=2` setting as a server-side
-  backstop.
+  statements, `EXPLAIN ANALYZE`, `INTO OUTFILE`, `SETTINGS` clauses, external table functions
+  such as `url()` and `remote()`, and multi-statement scripts before any network I/O; read-only
+  requests also carry the ClickHouse `readonly=1` setting as a server-side backstop. The guard is
+  conservative about ambiguous ClickHouse lexical regions (nested block comments, Unicode curly
+  quotes, unterminated quotes/comments, and unclosed dollar-quoted tags) and rejects them.
 
 ## Limitations and deferred items
 
@@ -63,6 +69,9 @@ To use HTTPS on a non-8443 port, include the port in the host URL (for example
 - **Bound parameters** are not supported by the HTTP provider yet.
 - **Cluster discovery** is limited to the configured endpoint; distributed and multi-node
   topologies are not enumerated, and Kafka/dictionary engines are shown as ordinary tables.
+- **Server profiles locked to `readonly=1`** cannot accept request-level row-limit settings;
+  row truncation is applied client-side within the response body cap.
+- **Writable query cancellation** is best-effort and depends on `KILL QUERY` permission.
 - Type decoding keeps wide integers that exceed `i64` as text to remain lossless.
 
 ## Demo mode

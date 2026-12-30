@@ -634,6 +634,14 @@ impl ConnectionProfile {
                 "host must not be empty".to_string(),
             ));
         }
+        if !uses_kubeconfig
+            && self.kind != ServiceKind::MongoDb
+            && (self.host.contains('?') || self.host.contains('#'))
+        {
+            return Err(CoreError::InvalidProfile(
+                "host must not contain a query string or fragment".to_string(),
+            ));
+        }
 
         if !self.kind.supported_auth().contains(&self.auth.kind()) {
             return Err(CoreError::InvalidProfile(format!(
