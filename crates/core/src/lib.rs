@@ -21,6 +21,7 @@ pub mod profile;
 pub mod provider;
 pub mod resource;
 pub mod role_ddl;
+pub mod search_path;
 pub mod secrets;
 pub mod shell;
 pub mod sql_admin;
