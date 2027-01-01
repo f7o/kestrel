@@ -2,7 +2,7 @@
 //!
 //! The explorer's `+ → Data Source` menu, the title bar's `+ New` menu, the collapsed rail's
 //! `+`, and the keyboard service picker all read the same groups, order, labels and icons so
-//! the ten services never drift between surfaces.
+//! the services never drift between surfaces.
 
 use std::rc::Rc;
 
@@ -27,6 +27,7 @@ pub const SERVICE_GROUPS: [(&str, &[ServiceKind]); 3] = [
             ServiceKind::MySql,
             ServiceKind::ClickHouse,
             ServiceKind::MongoDb,
+            ServiceKind::Elasticsearch,
         ],
     ),
     (
@@ -137,7 +138,8 @@ mod tests {
                 ServiceKind::Mssql,
                 ServiceKind::MySql,
                 ServiceKind::ClickHouse,
-                ServiceKind::MongoDb
+                ServiceKind::MongoDb,
+                ServiceKind::Elasticsearch
             ]
         );
         assert_eq!(

@@ -108,11 +108,13 @@ pub enum ServiceKind {
     Jenkins,
     /// MongoDB document database.
     MongoDb,
+    /// Elasticsearch search engine.
+    Elasticsearch,
 }
 
 impl ServiceKind {
     /// Every supported service kind.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Postgres,
         Self::Mssql,
         Self::MySql,
@@ -123,6 +125,7 @@ impl ServiceKind {
         Self::Minio,
         Self::Jenkins,
         Self::MongoDb,
+        Self::Elasticsearch,
     ];
 
     /// Human readable label used by the UI.
@@ -138,6 +141,7 @@ impl ServiceKind {
             Self::Minio => "MinIO",
             Self::Jenkins => "Jenkins",
             Self::MongoDb => "MongoDB",
+            Self::Elasticsearch => "Elasticsearch",
         }
     }
 
@@ -154,6 +158,7 @@ impl ServiceKind {
             Self::Minio => Some(9000),
             Self::Jenkins => Some(8080),
             Self::MongoDb => Some(27017),
+            Self::Elasticsearch => Some(9200),
         }
     }
 
@@ -164,8 +169,20 @@ impl ServiceKind {
     pub fn supports_tls_mode(&self) -> bool {
         matches!(
             *self,
-            Self::Postgres | Self::Mssql | Self::MySql | Self::ClickHouse | Self::MongoDb
+            Self::Postgres
+                | Self::Mssql
+                | Self::MySql
+                | Self::ClickHouse
+                | Self::MongoDb
+                | Self::Elasticsearch
         )
+    }
+
+    /// Whether this kind is browsed as collections of JSON documents.
+    ///
+    /// Document services use one session for every database and have no SQL console.
+    pub fn is_document(self) -> bool {
+        matches!(self, Self::MongoDb | Self::Elasticsearch)
     }
 
     /// Whether profiles of this kind can be reached through an SSH tunnel.
@@ -181,19 +198,23 @@ impl ServiceKind {
 
     /// Whether a credentials profile may omit the username.
     ///
-    /// Redis ACL users may be password-only and MongoDB supports unauthenticated connections and
-    /// mechanisms where the username is optional, so both accept an empty username.
+    /// Redis ACL users may be password-only, MongoDB supports unauthenticated connections and
+    /// mechanisms where the username is optional, and Elasticsearch may run with security disabled,
+    /// so all of them accept an empty username.
     pub fn allows_empty_username(self) -> bool {
-        matches!(self, Self::Redis | Self::MongoDb)
+        matches!(self, Self::Redis | Self::MongoDb | Self::Elasticsearch)
     }
 
     /// Whether a credentials profile may omit the password.
     ///
-    /// Redis servers may run without `requirepass`, MongoDB supports unauthenticated connections
-    /// when no username is supplied, and ClickHouse's default user commonly has no password, so
-    /// these kinds allow an empty password.
+    /// Redis servers may run without `requirepass`, MongoDB and Elasticsearch support
+    /// unauthenticated connections when no username is supplied, and ClickHouse's default user
+    /// commonly has no password, so these kinds allow an empty password.
     pub fn allows_empty_password(self) -> bool {
-        matches!(self, Self::Redis | Self::MongoDb | Self::ClickHouse)
+        matches!(
+            self,
+            Self::Redis | Self::MongoDb | Self::ClickHouse | Self::Elasticsearch
+        )
     }
 
     /// Authentication methods this service kind accepts.
@@ -209,6 +230,7 @@ impl ServiceKind {
             Self::Minio => &[AuthKind::Credentials],
             Self::Jenkins => &[AuthKind::ApiToken],
             Self::MongoDb => &[AuthKind::Credentials],
+            Self::Elasticsearch => &[AuthKind::Credentials, AuthKind::ApiToken],
         }
     }
 }
@@ -664,6 +686,14 @@ impl ConnectionProfile {
             })?;
         }
 
+        if self.kind == ServiceKind::Elasticsearch && self.host.contains(['@', '?', '#']) {
+            return Err(CoreError::InvalidProfile(
+                "Elasticsearch URLs must not contain `@`, `?` or `#`; enter credentials in the \
+                 credential fields instead"
+                    .to_string(),
+            ));
+        }
+
         // Kubernetes API tokens are bearer credentials: sending one over plaintext would leak it
         // to anyone on the path and lets a man-in-the-middle impersonate the API server.
         if self.kind == ServiceKind::Kubernetes
@@ -901,7 +931,7 @@ mod tests {
 
     #[test]
     fn service_kinds_expose_ports_and_auth() {
-        assert_eq!(ServiceKind::ALL.len(), 10);
+        assert_eq!(ServiceKind::ALL.len(), 11);
         assert_eq!(ServiceKind::Postgres.default_port(), Some(5432));
         assert_eq!(ServiceKind::Mssql.default_port(), Some(1433));
         assert_eq!(ServiceKind::MySql.default_port(), Some(3306));
@@ -921,6 +951,11 @@ mod tests {
         assert_eq!(ServiceKind::Jenkins.default_port(), Some(8080));
         assert_eq!(ServiceKind::MongoDb.default_port(), Some(27017));
         assert_eq!(ServiceKind::MongoDb.label(), "MongoDB");
+        assert_eq!(ServiceKind::Elasticsearch.default_port(), Some(9200));
+        assert_eq!(
+            ServiceKind::Elasticsearch.supported_auth(),
+            &[AuthKind::Credentials, AuthKind::ApiToken]
+        );
         assert_eq!(ServiceKind::MySql.label(), "MySQL / MariaDB");
         assert_eq!(ServiceKind::ClickHouse.label(), "ClickHouse");
 
@@ -1267,6 +1302,7 @@ mod tests {
         assert!(ServiceKind::MySql.supports_tls_mode());
         assert!(ServiceKind::ClickHouse.supports_tls_mode());
         assert!(ServiceKind::MongoDb.supports_tls_mode());
+        assert!(ServiceKind::Elasticsearch.supports_tls_mode());
         assert!(!ServiceKind::Kubernetes.supports_tls_mode());
         assert!(!ServiceKind::Redis.supports_tls_mode());
         assert!(!ServiceKind::RabbitMq.supports_tls_mode());
@@ -1275,24 +1311,30 @@ mod tests {
     }
 
     #[test]
-    fn allows_empty_username_for_redis_and_mongodb_only() {
+    fn allows_empty_username_for_kinds_that_can_run_without_sign_in() {
         for kind in ServiceKind::ALL {
             assert_eq!(
                 kind.allows_empty_username(),
-                matches!(kind, ServiceKind::Redis | ServiceKind::MongoDb),
+                matches!(
+                    kind,
+                    ServiceKind::Redis | ServiceKind::MongoDb | ServiceKind::Elasticsearch
+                ),
                 "{kind:?}"
             );
         }
     }
 
     #[test]
-    fn allows_empty_password_for_redis_mongodb_and_clickhouse() {
+    fn allows_empty_password_for_kinds_that_can_run_without_sign_in() {
         for kind in ServiceKind::ALL {
             assert_eq!(
                 kind.allows_empty_password(),
                 matches!(
                     kind,
-                    ServiceKind::Redis | ServiceKind::MongoDb | ServiceKind::ClickHouse
+                    ServiceKind::Redis
+                        | ServiceKind::MongoDb
+                        | ServiceKind::ClickHouse
+                        | ServiceKind::Elasticsearch
                 ),
                 "{kind:?}"
             );
@@ -1658,6 +1700,28 @@ mod tests {
                 ),
                 "{kind:?}"
             );
+        }
+    }
+
+    #[test]
+    fn validate_accepts_only_scheme_host_and_path_in_an_elasticsearch_url() {
+        let mut profile = ConnectionProfile::new(
+            "search",
+            ServiceKind::Elasticsearch,
+            Environment::Dev,
+            "https://search.internal/path",
+            credentials("elastic"),
+        );
+        assert!(profile.validate().is_ok());
+
+        for host in [
+            "https://elastic:hunter2@search.internal",
+            "https://search.internal/?api_key=hunter2",
+            "https://search.internal/orders/_doc#hunter2",
+        ] {
+            profile.host = host.to_string();
+            let message = profile.validate().unwrap_err().to_string();
+            assert!(!message.contains("hunter2"), "{message}");
         }
     }
 

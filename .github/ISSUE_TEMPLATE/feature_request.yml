@@ -18,6 +18,7 @@ body:
         - MySQL / MariaDB
         - ClickHouse
         - MongoDB
+        - Elasticsearch
         - Redis
         - RabbitMQ
         - Kubernetes

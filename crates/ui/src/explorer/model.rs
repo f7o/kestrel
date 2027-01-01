@@ -387,6 +387,7 @@ fn service_kind_segment(kind: ServiceKind) -> &'static str {
         ServiceKind::Minio => "minio",
         ServiceKind::Jenkins => "jenkins",
         ServiceKind::MongoDb => "mongodb",
+        ServiceKind::Elasticsearch => "elasticsearch",
     }
 }
 
@@ -402,7 +403,8 @@ fn root_kind_for_service(kind: ServiceKind) -> ResourceKind {
         | ServiceKind::Mssql
         | ServiceKind::MySql
         | ServiceKind::ClickHouse
-        | ServiceKind::MongoDb => ResourceKind::Other("Resource".to_string()),
+        | ServiceKind::MongoDb
+        | ServiceKind::Elasticsearch => ResourceKind::Other("Resource".to_string()),
     }
 }
 
@@ -1452,8 +1454,8 @@ where
         let id = NodeId::connection(profile.id);
         let (status, catalog) = (self.sessions)(profile.id);
         let previous_document = self.current_document;
-        self.current_document = profile.kind == ServiceKind::MongoDb
-            || catalog.is_some_and(|catalog| catalog.supports_documents);
+        self.current_document =
+            profile.kind.is_document() || catalog.is_some_and(|catalog| catalog.supports_documents);
         let has_live_session = (self.has_live_session)(profile.id);
         let base_expanded = self.expanded.contains(&id);
         let (index, matched) = self.begin(

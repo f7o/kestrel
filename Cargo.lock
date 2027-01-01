@@ -5312,6 +5312,7 @@ dependencies = [
  "kestrel-ai",
  "kestrel-core",
  "kestrel-provider-clickhouse",
+ "kestrel-provider-elasticsearch",
  "kestrel-provider-jenkins",
  "kestrel-provider-kubernetes",
  "kestrel-provider-minio",
@@ -5381,6 +5382,20 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "kestrel-provider-elasticsearch"
+version = "0.2.1"
+dependencies = [
+ "async-trait",
+ "kestrel-core",
+ "kestrel-provider-http",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
  "uuid",
 ]
 

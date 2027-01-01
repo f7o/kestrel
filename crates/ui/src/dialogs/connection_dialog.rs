@@ -100,6 +100,11 @@ fn password_is_optional_for(kind: ServiceKind, username: &str) -> bool {
     kind.allows_empty_password() && username.trim().is_empty()
 }
 
+/// Whether token sign-in of `kind` has no use for a username.
+fn hides_token_username(kind: ServiceKind) -> bool {
+    kind == ServiceKind::Elasticsearch
+}
+
 /// Whether the keyring entry referenced by an edited profile is known to exist.
 ///
 /// The secret value itself is never stored in the form; this state only distinguishes an
@@ -182,6 +187,8 @@ pub struct ConnectionFormData {
     pub is_edit: bool,
     /// Keyring key of the existing secret, kept when no new secret is typed.
     pub existing_secret_key: Option<SecretKey>,
+    /// Sign-in method that `existing_secret_key` was saved for.
+    pub existing_auth_kind: Option<AuthKind>,
     /// Whether the keyring entry behind `existing_secret_key` is present, absent or not checked.
     pub stored_secret_state: StoredSecretState,
     /// Whether the user asked to delete the stored secret when saving this profile.
@@ -245,6 +252,7 @@ impl fmt::Debug for ConnectionFormData {
             .field("write_confirmation", &self.write_confirmation)
             .field("is_edit", &self.is_edit)
             .field("existing_secret_key", &self.existing_secret_key)
+            .field("existing_auth_kind", &self.existing_auth_kind)
             .field("stored_secret_state", &self.stored_secret_state)
             .field("clear_stored_secret", &self.clear_stored_secret)
             .field("tags", &self.tags)
@@ -306,6 +314,7 @@ impl ConnectionFormData {
             write_confirmation: false,
             is_edit: false,
             existing_secret_key: None,
+            existing_auth_kind: None,
             stored_secret_state: StoredSecretState::Unknown,
             clear_stored_secret: false,
             tags: Vec::new(),
@@ -432,6 +441,7 @@ impl ConnectionFormData {
             write_confirmation: false,
             is_edit: true,
             existing_secret_key: profile.auth.secret_key().cloned(),
+            existing_auth_kind: Some(profile.auth.kind()),
             stored_secret_state: StoredSecretState::Unknown,
             clear_stored_secret: false,
             tags: profile.tags.clone(),
@@ -531,9 +541,19 @@ impl ConnectionFormData {
     /// Whether the edited profile has a keyring entry that saving can keep.
     ///
     /// Unknown keys are treated as present until the edit dialog's background probe confirms
-    /// that the entry is missing.
+    /// that the entry is missing. A password cannot serve as an API key or the other way around, so
+    /// an entry saved for another sign-in method does not count.
     pub fn has_stored_secret(&self) -> bool {
-        self.existing_secret_key.is_some() && self.stored_secret_state != StoredSecretState::Absent
+        self.existing_secret_key.is_some()
+            && self.stored_secret_state != StoredSecretState::Absent
+            && !self.changes_secret_type()
+    }
+
+    /// Whether the edited profile switches between two sign-in methods that both store a secret.
+    fn changes_secret_type(&self) -> bool {
+        self.existing_secret_key.is_some()
+            && matches!(self.auth_kind, AuthKind::Credentials | AuthKind::ApiToken)
+            && self.existing_auth_kind != Some(self.auth_kind)
     }
 
     /// Placeholder for the password/token input, reflecting whether a stored secret can be kept.
@@ -816,7 +836,7 @@ impl ConnectionFormData {
                 context: self.kube_context.trim().to_string(),
             },
             AuthKind::ApiToken => AuthMethod::ApiToken {
-                username: non_empty(username),
+                username: non_empty(username).filter(|_| !hides_token_username(self.kind)),
                 secret_key,
             },
             AuthKind::Credentials => AuthMethod::Credentials {
@@ -897,12 +917,18 @@ impl ConnectionFormData {
         };
 
         if let Err(err) = profile.validate() {
-            return Err(vec![FieldError::new(FormField::Profile, err.to_string())]);
+            // The form shows no message for `Profile`, and only the host of an Elasticsearch
+            // profile can still be invalid here.
+            let field = match self.kind {
+                ServiceKind::Elasticsearch => FormField::Host,
+                _ => FormField::Profile,
+            };
+            return Err(vec![FieldError::new(field, err.to_string())]);
         }
 
         let primary = if uses_secret && !self.secret.is_empty() {
             SecretChange::Set(self.secret.clone())
-        } else if clears_stored_secret {
+        } else if clears_stored_secret || self.changes_secret_type() {
             SecretChange::Clear
         } else {
             SecretChange::Keep
@@ -1932,6 +1958,7 @@ fn service_subtitle(kind: ServiceKind) -> &'static str {
         ServiceKind::MySql => "MySQL / MariaDB · Relational Database",
         ServiceKind::ClickHouse => "ClickHouse · Analytics Database",
         ServiceKind::MongoDb => "MongoDB · Document Store",
+        ServiceKind::Elasticsearch => "Elasticsearch · Search Engine",
         ServiceKind::Redis => "Redis · Key-Value Store",
         ServiceKind::RabbitMq => "RabbitMQ · Message Broker",
         ServiceKind::Minio => "MinIO · Object Storage",
@@ -2092,8 +2119,12 @@ impl Render for ConnectionDialogView {
                     .rounded(px(12.))
                     .when(auth_kind == *auth, |this| this.primary())
                     .when(auth_kind != *auth, |this| this.outline())
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_auth_kind(*auth, cx);
+                        let placeholder = this.form.secret_placeholder();
+                        this.inputs.secret.update(cx, |input, cx| {
+                            input.set_placeholder(placeholder, window, cx);
+                        });
                     })),
             );
         }
@@ -2377,14 +2408,20 @@ impl Render for ConnectionDialogView {
                 .gap_3()
                 .w_full()
                 .min_w_0()
+                .when(!hides_token_username(kind), |this| {
+                    this.child(labeled(
+                        "Username (optional)",
+                        Input::new(&self.inputs.username).w_full(),
+                        self.error_for(FormField::Username),
+                        cx,
+                    ))
+                })
                 .child(labeled(
-                    "Username (optional)",
-                    Input::new(&self.inputs.username).w_full(),
-                    self.error_for(FormField::Username),
-                    cx,
-                ))
-                .child(labeled(
-                    "Token",
+                    if kind == ServiceKind::Elasticsearch {
+                        "API key"
+                    } else {
+                        "Token"
+                    },
                     Input::new(&self.inputs.secret).w_full().mask_toggle(),
                     self.error_for(FormField::Secret),
                     cx,
@@ -2566,17 +2603,26 @@ impl Render for ConnectionDialogView {
         }
 
         if kind.supports_tls_mode() {
-            let tls_hint = if kind == ServiceKind::MongoDb {
-                "Prefer uses verified TLS for mongodb+srv:// URIs and plaintext for plain \
-                 hosts. Require encrypts the connection; Verify Full also checks the \
-                 certificate chain and host name."
-            } else if kind == ServiceKind::ClickHouse {
-                "Disable and Prefer use plaintext HTTP. Require and Verify Full use HTTPS \
-                 (port 8443 by default); Verify Full also checks the certificate chain and \
-                 host name."
-            } else {
-                "Require encrypts the connection; Verify Full also checks the \
-                 certificate chain and host name."
+            let tls_hint = match kind {
+                ServiceKind::MongoDb => {
+                    "Prefer uses verified TLS for mongodb+srv:// URIs and plaintext for plain \
+                     hosts. Require encrypts the connection; Verify Full also checks the \
+                     certificate chain and host name."
+                }
+                ServiceKind::ClickHouse => {
+                    "Disable and Prefer use plaintext HTTP. Require and Verify Full use HTTPS \
+                     (port 8443 by default); Verify Full also checks the certificate chain and \
+                     host name."
+                }
+                ServiceKind::Elasticsearch => {
+                    "Prefer and Verify Full use HTTPS and check the certificate. Require uses \
+                     HTTPS without checking it. Disable uses plain HTTP, and so does Prefer when \
+                     the host starts with http://."
+                }
+                _ => {
+                    "Require encrypts the connection; Verify Full also checks the \
+                     certificate chain and host name."
+                }
             };
             server_children.push(
                 v_flex()
@@ -3112,7 +3158,8 @@ mod tests {
                 | ServiceKind::Redis
                 | ServiceKind::RabbitMq
                 | ServiceKind::Minio
-                | ServiceKind::MongoDb => AuthKind::Credentials,
+                | ServiceKind::MongoDb
+                | ServiceKind::Elasticsearch => AuthKind::Credentials,
                 ServiceKind::Kubernetes => AuthKind::Kubeconfig,
                 ServiceKind::Jenkins => AuthKind::ApiToken,
             };
@@ -3582,6 +3629,76 @@ mod tests {
         form.secret = "secret".to_string();
         let (_, secret) = form.to_profile().expect("authenticated mongo form");
         assert_eq!(secret.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn elasticsearch_needs_an_api_key_but_can_connect_without_sign_in() {
+        let mut form = ConnectionFormData::for_kind(ServiceKind::Elasticsearch);
+        form.name = "search".to_string();
+        form.host = "search.internal".to_string();
+        assert!(form.to_profile().is_ok(), "security can be disabled");
+
+        form.auth_kind = AuthKind::ApiToken;
+        assert!(form.to_profile().is_err(), "an API key cannot be empty");
+        form.set_secret("encoded-key");
+        let (_, secret) = form.to_profile().expect("API key form");
+        assert_eq!(secret.as_deref(), Some("encoded-key"));
+
+        form.username = "left over from password sign-in".to_string();
+        let (profile, _) = form.to_profile().expect("API key form");
+        assert!(matches!(
+            profile.auth,
+            AuthMethod::ApiToken { username: None, .. }
+        ));
+
+        form.host = "https://search.internal/?api_key=abc".to_string();
+        let errors = form.to_profile().unwrap_err();
+        assert_eq!(
+            errors[0].field,
+            FormField::Host,
+            "the form shows the reason"
+        );
+    }
+
+    #[test]
+    fn switching_the_sign_in_method_never_reuses_the_stored_secret() {
+        for (saved, chosen) in [
+            (AuthKind::Credentials, AuthKind::ApiToken),
+            (AuthKind::ApiToken, AuthKind::Credentials),
+        ] {
+            let mut form = ConnectionFormData::for_kind(ServiceKind::Elasticsearch);
+            form.name = "search".to_string();
+            form.host = "search.internal".to_string();
+            form.username = "elastic".to_string();
+            form.auth_kind = saved;
+            form.set_secret("first");
+            let (profile, _) = form.to_profile().expect("saved form");
+
+            let mut edit = ConnectionFormData::from_profile(&profile);
+            edit.stored_secret_state = StoredSecretState::Present;
+            assert!(
+                edit.to_profile().is_ok(),
+                "the same method keeps its secret"
+            );
+
+            edit.auth_kind = chosen;
+            edit.username = "elastic".to_string();
+            assert_eq!(edit.secret_placeholder(), "Password or token");
+            let errors = edit.to_profile().unwrap_err();
+            assert_eq!(errors[0].field, FormField::Secret);
+            edit.set_secret("second");
+            assert!(edit.to_profile().is_ok());
+
+            if chosen == AuthKind::Credentials {
+                edit.set_secret("");
+                edit.username = String::new();
+                let (_, changes) = edit.to_profile_with_secret_changes().expect("no sign-in");
+                assert!(
+                    matches!(changes.primary, SecretChange::Clear),
+                    "the unused key does not stay in the keyring"
+                );
+            }
+        }
     }
 
     #[test]
