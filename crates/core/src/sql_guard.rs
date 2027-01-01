@@ -590,6 +590,9 @@ fn check_clickhouse_statement(tokens: &[String], cleaned: &str) -> CoreResult<()
     let first = tokens.first().map(String::as_str);
     let has_unsafe_clause =
         clickhouse_has_settings_clause(cleaned) || clickhouse_has_external_table_function(cleaned);
+    let has_parallel_with = tokens
+        .windows(2)
+        .any(|window| window[0] == "PARALLEL" && window[1] == "WITH");
     let has_forbidden_keyword = |skip_create: bool| {
         tokens.iter().skip(1).any(|token| {
             !(skip_create && token == "CREATE")
@@ -600,7 +603,7 @@ fn check_clickhouse_statement(tokens: &[String], cleaned: &str) -> CoreResult<()
     // `SHOW CREATE TABLE` is read-only even though it contains the `CREATE` keyword; every other
     // forbidden keyword (such as `INTO` or `OUTFILE`) still rejects the statement.
     if first == Some("SHOW") {
-        if has_unsafe_clause || has_forbidden_keyword(true) {
+        if has_unsafe_clause || has_parallel_with || has_forbidden_keyword(true) {
             return Err(CoreError::ReadOnlyViolation(
                 "statement is not read-only".into(),
             ));
@@ -610,7 +613,7 @@ fn check_clickhouse_statement(tokens: &[String], cleaned: &str) -> CoreResult<()
 
     let explain_analyze = first == Some("EXPLAIN") && tokens.iter().any(|token| token == "ANALYZE");
 
-    if explain_analyze || has_unsafe_clause || has_forbidden_keyword(false) {
+    if explain_analyze || has_unsafe_clause || has_parallel_with || has_forbidden_keyword(false) {
         return Err(CoreError::ReadOnlyViolation(
             "statement is not read-only".into(),
         ));
@@ -659,7 +662,61 @@ fn next_clickhouse_word(sql: &str, mut index: usize) -> Option<(String, usize)> 
     (index > start).then(|| (sql[start..index].to_ascii_uppercase(), index))
 }
 
-/// Detects a ClickHouse `SETTINGS name = value` clause without blocking names like
+/// Whether `sql[..dot_index]` ends with a real ClickHouse identifier (ignoring whitespace)
+/// followed by the dot at `dot_index`. A numeric literal such as `1.` is not an identifier.
+fn clickhouse_identifier_before_dot(sql: &str, dot_index: usize) -> bool {
+    let before = sql[..dot_index].trim_end_matches(is_clickhouse_whitespace);
+    let identifier_len = before
+        .chars()
+        .rev()
+        .take_while(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '$'))
+        .map(char::len_utf8)
+        .sum::<usize>();
+    let identifier = &before[before.len() - identifier_len..];
+    identifier
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_alphabetic() || first == '_')
+}
+
+fn is_clickhouse_query_clause_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "FROM"
+            | "WHERE"
+            | "GROUP"
+            | "HAVING"
+            | "ORDER"
+            | "LIMIT"
+            | "OFFSET"
+            | "UNION"
+            | "AS"
+            | "AND"
+            | "OR"
+            | "SELECT"
+            | "WITH"
+            | "JOIN"
+            | "LEFT"
+            | "RIGHT"
+            | "INNER"
+            | "OUTER"
+            | "FULL"
+            | "CROSS"
+            | "ON"
+            | "USING"
+            | "SETTINGS"
+            | "FORMAT"
+            | "INTO"
+            | "PREWHERE"
+            | "QUALIFY"
+            | "WINDOW"
+            | "SAMPLE"
+            | "ARRAY"
+            | "VALUES"
+    )
+}
+
+/// Detects a ClickHouse `SETTINGS name [= value]` clause without blocking names like
 /// `system.settings` or a `settings` column.
 fn clickhouse_has_settings_clause(sql: &str) -> bool {
     let bytes = sql.as_bytes();
@@ -677,14 +734,23 @@ fn clickhouse_has_settings_clause(sql: &str) -> bool {
         if !word.eq_ignore_ascii_case("SETTINGS") {
             continue;
         }
-        if previous_clickhouse_non_whitespace(&sql[..start]).is_some_and(|previous| previous == '.')
+        let previous_non_whitespace = sql[..start]
+            .char_indices()
+            .rev()
+            .find(|(_, ch)| !is_clickhouse_whitespace(*ch));
+        if let Some((dot_index, '.')) = previous_non_whitespace
+            && clickhouse_identifier_before_dot(sql, dot_index)
         {
             continue;
         }
-        let Some((_, next_end)) = next_clickhouse_word(sql, index) else {
+        let Some((next_word, next_end)) = next_clickhouse_word(sql, index) else {
             continue;
         };
         if skip_clickhouse_whitespace(&sql[next_end..]).starts_with('=') {
+            return true;
+        }
+        // ClickHouse also accepts a bare boolean form such as `SETTINGS some_bool`.
+        if !is_clickhouse_query_clause_keyword(&next_word) {
             return true;
         }
     }
@@ -2200,11 +2266,12 @@ mod tests {
             "SELECT $tag$'DROP TABLE x'$tag$ AS value",
             "SELECT $1$abc$1$ AS value",
             "SELECT $1a$'DROP TABLE x'$1a$ AS value",
-            "SELECT $a-b$'DROP TABLE x'$a-b$ AS value",
             "SELECT 1 // line comment",
             "SELECT 1 # line comment",
             "SELECT replace(name, 'a', 'b') FROM t",
             "SELECT * REPLACE (name AS alias) FROM t",
+            "SELECT settings FROM t",
+            "SELECT settings AS x FROM t",
             "SELECT * FROM system.settings",
             "SELECT * FROM system\u{200B}.settings",
             "SELECT * FROM system.tables",
@@ -2250,6 +2317,8 @@ mod tests {
             "SELECT $123$'$123$ INTO OUTFILE '/tmp/x' --'",
             "SELECT $1a$'$1a$ INTO OUTFILE '/tmp/x' --'",
             "SELECT $a-b$'$a-b$ INTO OUTFILE '/tmp/x' --'",
+            "SELECT $a-b$'DROP TABLE x'$a-b$ AS value",
+            "SELECT $\n$'DROP TABLE x'$\n$ AS value",
             "SELECT `\\`'` INTO OUTFILE '/tmp/x' --'",
             "SELECT ‘x’ INTO OUTFILE '/tmp/x'",
             "SELECT “x” INTO OUTFILE '/tmp/x'",
@@ -2258,7 +2327,10 @@ mod tests {
             "SELECT 1 SETTINGS max_result_rows = 0",
             "SELECT 1 SETTINGS\u{200B}readonly=0",
             "SELECT 1 SETTINGS\u{00A0}readonly=0",
+            "SELECT 1 SETTINGS some_bool",
+            "SELECT 1. SETTINGS readonly=2",
             "SELECT * FROM t SETTINGS readonly = 0",
+            "SELECT * FROM t SETTINGS some_bool",
             "SELECT * FROM url('http://example.com')",
             "SELECT * FROM url\u{200B}('http://example.com')",
             "SELECT * FROM remote('host', db.t)",
@@ -2269,6 +2341,8 @@ mod tests {
             "SHOW CREATE TABLE t INTO OUTFILE '/tmp/x'",
             "SHOW CREATE TABLE t SETTINGS readonly = 0",
             "EXPLAIN ANALYZE SELECT 1",
+            "SELECT 1 PARALLEL WITH TRUNCATE TABLE t",
+            "SELECT 1 PARALLEL WITH SELECT 2",
             "SELECT 1; DROP TABLE t",
             "WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x",
         ] {
@@ -2287,6 +2361,8 @@ mod tests {
             "SELECT $tag$unterminated",
             "SELECT $1$unterminated",
             "SELECT $a-b$unterminated",
+            "SELECT $a-b$closed$a-b$",
+            "SELECT $\n$closed$\n$",
             "SELECT * FROM `unterminated",
             "SELECT 1 /* unterminated",
             "SELECT 1 /* outer /* inner */ */",

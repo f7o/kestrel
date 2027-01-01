@@ -33,8 +33,8 @@ pub struct ClickHouseSpan {
     pub closed: bool,
     /// Whether the region contains syntax whose meaning is uncertain.
     ///
-    /// Set for nested block comment openers, Unicode curly quotes and unclosed non-word dollar
-    /// tags, which callers reject conservatively.
+    /// Set for nested block comment openers, Unicode curly quotes and non-word dollar tags,
+    /// which callers reject conservatively.
     pub ambiguous: bool,
 }
 
@@ -104,17 +104,14 @@ fn dollar_quote_allowed_at(bytes: &[u8], start: usize) -> bool {
 
 /// Scans a ClickHouse dollar-quoted string such as `$$...$$`, `$tag$...$tag$` or `$a-b$...$a-b$`.
 ///
-/// ClickHouse accepts arbitrary tag characters (including digits, spaces and punctuation) and
-/// only treats `$...$` as a heredoc when the matching closing delimiter exists; otherwise the
-/// `$` characters belong to ordinary tokens.
+/// ClickHouse versions disagree on non-word tags (including tags with newlines), so every
+/// `$...$` whose tag contains anything other than ASCII alphanumerics and `_` is reported as
+/// ambiguous, whether or not a matching closing delimiter follows.
 fn dollar_quoted(bytes: &[u8], start: usize) -> Option<ClickHouseSpan> {
     let mut delimiter_end = start + 1;
     while let Some(&byte) = bytes.get(delimiter_end) {
         if byte == b'$' {
             break;
-        }
-        if matches!(byte, b'\n' | b'\r') {
-            return None;
         }
         delimiter_end += 1;
     }
@@ -123,6 +120,11 @@ fn dollar_quoted(bytes: &[u8], start: usize) -> Option<ClickHouseSpan> {
     }
     let delimiter_len = delimiter_end - start + 1;
     let delimiter = &bytes[start..start + delimiter_len];
+    let tag = &bytes[start + 1..delimiter_end];
+    let valid_word_tag = tag.is_empty()
+        || tag
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_');
     let mut index = start + delimiter_len;
     while index + delimiter_len <= bytes.len() {
         if &bytes[index..index + delimiter_len] == delimiter {
@@ -130,16 +132,11 @@ fn dollar_quoted(bytes: &[u8], start: usize) -> Option<ClickHouseSpan> {
                 kind: ClickHouseSpanKind::String,
                 end: index + delimiter_len,
                 closed: true,
-                ambiguous: false,
+                ambiguous: !valid_word_tag,
             });
         }
         index += 1;
     }
-    let tag = &bytes[start + 1..delimiter_end];
-    let valid_word_tag = tag.is_empty()
-        || tag
-            .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_');
     Some(ClickHouseSpan {
         kind: ClickHouseSpanKind::String,
         end: bytes.len(),
@@ -296,12 +293,21 @@ mod tests {
         assert_eq!(span("$$'$$", 0).end, 5);
         assert_eq!(span("$1$hidden$1$", 0).end, 12);
         assert_eq!(span("$1a$hidden$1a$", 0).end, 14);
-        assert_eq!(span("$a-b$hidden$a-b$", 0).end, 16);
+        let non_word = span("$a-b$hidden$a-b$", 0);
+        assert_eq!(non_word.end, 16);
+        assert!(non_word.closed);
+        assert!(non_word.ambiguous);
         assert!(scan_clickhouse_span(b"a$$hidden$$", 1).is_none());
         assert!(scan_clickhouse_span(b"x$tag$abc$tag$", 1).is_none());
         let unclosed_non_word = span("$a-b$abc", 0);
         assert!(!unclosed_non_word.closed);
         assert!(unclosed_non_word.ambiguous);
+        let newline_tag = span("$\n$hidden$\n$", 0);
+        assert!(newline_tag.closed);
+        assert!(newline_tag.ambiguous);
+        let unclosed_newline_tag = span("$\n$hidden", 0);
+        assert!(!unclosed_newline_tag.closed);
+        assert!(unclosed_newline_tag.ambiguous);
     }
 
     #[test]

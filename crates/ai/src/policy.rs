@@ -169,12 +169,15 @@ pub(crate) fn validate_probe_sql(sql: &str, dialect: Dialect) -> Result<(), Stri
         Dialect::MySql => {
             validate_unqualified_table_names(&tokens, &["information_schema"], None, "MySQL")?
         }
-        Dialect::ClickHouse => validate_unqualified_table_names(
-            &tokens,
-            &["system"],
-            Some(CLICKHOUSE_SAFE_SYSTEM_TABLES),
-            "ClickHouse",
-        )?,
+        Dialect::ClickHouse => {
+            validate_unqualified_table_names(
+                &tokens,
+                &["system"],
+                Some(CLICKHOUSE_SAFE_SYSTEM_TABLES),
+                "ClickHouse",
+            )?;
+            validate_clickhouse_references(&tokens)?;
+        }
         _ => {}
     }
     validate_functions(&tokens, dialect)?;
@@ -434,6 +437,215 @@ fn is_clickhouse_whitespace(ch: char) -> bool {
         ch,
         '\u{180E}' | '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}'
     )
+}
+
+/// Fails closed for ClickHouse probes: every `a.b` reference must use a table name, table alias,
+/// or CTE defined by the probe, or an allowlisted `system` table. This rejects cross-database
+/// references hidden behind clause-keyword aliases, nested `FROM`-first subqueries, or function
+/// calls such as `in(...)` without relying on tracking every table-list position.
+fn validate_clickhouse_references(tokens: &[Token]) -> Result<(), String> {
+    let mut known = Vec::new();
+    collect_clickhouse_cte_names(tokens, &mut known);
+    collect_clickhouse_relation_names(tokens, &mut known);
+    for window in tokens.windows(3) {
+        if window[0].kind != TokenKind::Ident
+            || window[1].kind != TokenKind::Dot
+            || window[2].kind != TokenKind::Ident
+        {
+            continue;
+        }
+        let qualifier = &window[0].text;
+        let member = &window[2].text;
+        let known_relation = known
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(qualifier));
+        let safe_system = qualifier.eq_ignore_ascii_case("system")
+            && CLICKHOUSE_SAFE_SYSTEM_TABLES
+                .iter()
+                .any(|table| table.eq_ignore_ascii_case(member));
+        if !known_relation && !safe_system {
+            return Err(format!(
+                "`{qualifier}.{member}` is not allowed in ClickHouse read-only SQL probes; qualify \
+                 columns only through table aliases, CTEs, or allowed system tables"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn collect_clickhouse_cte_names(tokens: &[Token], known: &mut Vec<String>) {
+    for index in 2..tokens.len().saturating_sub(1) {
+        let token = &tokens[index];
+        if token.kind != TokenKind::Ident || token.quoted || !token.text.eq_ignore_ascii_case("AS")
+        {
+            continue;
+        }
+        if tokens.get(index + 1).map(|next| next.kind) != Some(TokenKind::LParen) {
+            continue;
+        }
+        let Some(name) = tokens.get(index - 1) else {
+            continue;
+        };
+        if name.kind != TokenKind::Ident {
+            continue;
+        }
+        let Some(introducer) = tokens.get(index - 2) else {
+            continue;
+        };
+        let introduced = introducer.kind == TokenKind::Comma
+            || (introducer.kind == TokenKind::Ident
+                && !introducer.quoted
+                && introducer.text.eq_ignore_ascii_case("WITH"));
+        if introduced {
+            known.push(name.text.clone());
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ClickHouseRelationLevel {
+    in_from: bool,
+    expect_table: bool,
+    after_table: bool,
+}
+
+fn is_clickhouse_relation_boundary(token: &Token) -> bool {
+    if token.quoted {
+        return false;
+    }
+    matches!(
+        token.text.to_ascii_uppercase().as_str(),
+        "WHERE"
+            | "PREWHERE"
+            | "GROUP"
+            | "HAVING"
+            | "ORDER"
+            | "LIMIT"
+            | "OFFSET"
+            | "SETTINGS"
+            | "FORMAT"
+            | "UNION"
+            | "QUALIFY"
+            | "WINDOW"
+            | "SAMPLE"
+            | "JOIN"
+            | "STRAIGHT_JOIN"
+            | "INNER"
+            | "LEFT"
+            | "RIGHT"
+            | "FULL"
+            | "CROSS"
+            | "OUTER"
+            | "ARRAY"
+            | "ASOF"
+            | "ANY"
+            | "ALL"
+            | "ON"
+            | "USING"
+            | "FINAL"
+            | "AS"
+            | "SELECT"
+            | "FROM"
+    )
+}
+
+fn collect_clickhouse_relation_names(tokens: &[Token], known: &mut Vec<String>) {
+    let mut stack: Vec<ClickHouseRelationLevel> = Vec::new();
+    let mut level = ClickHouseRelationLevel::default();
+    let mut index = 0usize;
+    while let Some(token) = tokens.get(index) {
+        match token.kind {
+            TokenKind::LParen => {
+                stack.push(ClickHouseRelationLevel {
+                    in_from: level.in_from,
+                    expect_table: false,
+                    after_table: level.after_table || level.expect_table,
+                });
+                level = ClickHouseRelationLevel::default();
+                index += 1;
+                continue;
+            }
+            TokenKind::RParen => {
+                level = stack.pop().unwrap_or_default();
+                index += 1;
+                continue;
+            }
+            TokenKind::Comma => {
+                if level.in_from {
+                    level.expect_table = true;
+                    level.after_table = false;
+                }
+                index += 1;
+                continue;
+            }
+            _ => {}
+        }
+        let previous_is_dot = index
+            .checked_sub(1)
+            .and_then(|previous| tokens.get(previous))
+            .is_some_and(|previous| previous.kind == TokenKind::Dot);
+        if level.expect_table && token.kind == TokenKind::Ident {
+            let qualified = tokens
+                .get(index + 1)
+                .is_some_and(|next| next.kind == TokenKind::Dot)
+                && tokens
+                    .get(index + 2)
+                    .is_some_and(|next| next.kind == TokenKind::Ident);
+            if qualified {
+                index += 3;
+            } else {
+                known.push(token.text.clone());
+                index += 1;
+            }
+            level.expect_table = false;
+            level.after_table = true;
+            continue;
+        }
+        if level.after_table && token.kind == TokenKind::Ident && !previous_is_dot {
+            if !token.quoted && token.text.eq_ignore_ascii_case("AS") {
+                if let Some(alias) = tokens.get(index + 1)
+                    && alias.kind == TokenKind::Ident
+                {
+                    known.push(alias.text.clone());
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+                level.after_table = false;
+                continue;
+            }
+            if !is_clickhouse_relation_boundary(token) {
+                known.push(token.text.clone());
+                level.after_table = false;
+                index += 1;
+                continue;
+            }
+            level.after_table = false;
+        }
+        if token.kind == TokenKind::Ident && !token.quoted && !previous_is_dot {
+            match token.text.to_ascii_uppercase().as_str() {
+                "FROM" | "JOIN" | "STRAIGHT_JOIN" => {
+                    if !level.expect_table {
+                        level.in_from = true;
+                        level.expect_table = true;
+                        level.after_table = false;
+                    }
+                }
+                "WHERE" | "PREWHERE" | "GROUP" | "HAVING" | "ORDER" | "LIMIT" | "OFFSET"
+                | "SETTINGS" | "FORMAT" | "UNION" | "QUALIFY" | "WINDOW" | "SAMPLE" => {
+                    level.in_from = false;
+                    level.expect_table = false;
+                    level.after_table = false;
+                }
+                "ON" | "USING" => {
+                    level.expect_table = false;
+                    level.after_table = false;
+                }
+                _ => {}
+            }
+        }
+        index += 1;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1665,8 +1877,10 @@ mod tests {
             "SELECT * FROM system.parts LIMIT 10",
             "SELECT * FROM system.settings",
             "SELECT * FROM \"events\" LIMIT 10",
-            "SELECT * FROM events WHERE id IN (other_alias.id, 2)",
+            "SELECT * FROM events WHERE id IN (events.id, 2)",
             "SELECT EXTRACT(YEAR FROM events.created_at) FROM events",
+            "SELECT e.id FROM events AS e",
+            "SELECT t.name FROM system.tables AS t",
             "SELECT 1 # SLEEP(3)",
             "SELECT 1 -- comment\n",
             "SELECT 'a\\'b' AS s",
@@ -1674,7 +1888,6 @@ mod tests {
             "SELECT $tag$sleep(3)$tag$ AS s",
             "SELECT $1$abc$1$ AS s",
             "SELECT $123$abc$123$ AS s",
-            "SELECT $a-b$'sleep(3)'$a-b$ AS s",
             "SELECT 1 // SLEEP(3)",
             "WITH totals AS (SELECT team_id, count() AS n FROM events GROUP BY team_id) SELECT * FROM totals",
         ] {
@@ -1687,6 +1900,13 @@ mod tests {
             "SELECT * FROM events WHERE id IN (secret_db.users)",
             "SELECT 1 IN (secret_db.t)",
             "SELECT * FROM events WHERE id IN (secret_db.t)",
+            "SELECT * FROM t AS limit, secret_db.users",
+            "SELECT substring((FROM secret_db.t SELECT max(x)), 1, 50)",
+            "SELECT count() FROM t WHERE in(id, secret_db.users)",
+            "SELECT foo.id FROM events",
+            "SELECT 1 AS secret_db, secret_db.users FROM events",
+            "SELECT $a-b$'sleep(3)'$a-b$ AS s",
+            "SELECT $\n$'sleep(3)'$\n$ AS s",
             "WITH 1 AS y FROM other.events SELECT y",
             "SELECT (FROM other.events SELECT max(id))",
             "SELECT * FROM system.query_log",

@@ -103,17 +103,17 @@ impl ClickHouseProvider {
         let mut query: Vec<(String, String)> = vec![
             ("database".to_string(), self.config.database.clone()),
             ("default_format".to_string(), "JSONCompact".to_string()),
-            (
-                "http_write_exception_in_output_format".to_string(),
-                "1".to_string(),
-            ),
-            (
-                "output_format_json_quote_64bit_integers".to_string(),
-                "1".to_string(),
-            ),
         ];
         if !reduced {
             query.extend([
+                (
+                    "http_write_exception_in_output_format".to_string(),
+                    "1".to_string(),
+                ),
+                (
+                    "output_format_json_quote_64bit_integers".to_string(),
+                    "1".to_string(),
+                ),
                 (
                     "cancel_http_readonly_queries_on_client_close".to_string(),
                     "1".to_string(),
@@ -170,6 +170,7 @@ impl ClickHouseProvider {
         if let Some(profile_mode) = readonly_profile_hint(response.status, &response.body)
             && profile_mode != mode
             && (spec.read_only || profile_mode == PROFILE_MODE_READONLY_ONE)
+            && self.probe_profile_mode(mode, profile_mode).await
         {
             let retry = self.send_once(&spec, profile_mode).await?;
             if retry.status.is_success() {
@@ -179,6 +180,33 @@ impl ClickHouseProvider {
             return Err(map_clickhouse_error(retry.status, &retry.body));
         }
         Err(map_clickhouse_error(response.status, &response.body))
+    }
+
+    /// Confirms a readonly-profile fallback with a fixed internal probe instead of trusting an
+    /// error that user SQL might have caused.
+    async fn probe_profile_mode(&self, current: u8, candidate: u8) -> bool {
+        let probe = QuerySpec {
+            sql: "SELECT 1",
+            params: &[],
+            read_only: true,
+            max_rows: 1,
+            query_id: None,
+            timeout: Some(TEST_TIMEOUT),
+            cancel: None,
+        };
+        match self.send_once(&probe, current).await {
+            Ok(response) if response.status.is_success() => return false,
+            Ok(response) => {
+                if readonly_profile_hint(response.status, &response.body) != Some(candidate) {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+        matches!(
+            self.send_once(&probe, candidate).await,
+            Ok(response) if response.status.is_success()
+        )
     }
 
     async fn send_once(&self, spec: &QuerySpec<'_>, mode: u8) -> CoreResult<RawResponse> {
@@ -910,6 +938,52 @@ mod tests {
         profile
     }
 
+    async fn mock_server_sequence(
+        responses: Vec<(&'static str, &'static str)>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                loop {
+                    let read = stream.read(&mut buffer).await.unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                    let text = String::from_utf8_lossy(&request);
+                    if let Some(header_end) = text.find("\r\n\r\n") {
+                        let headers = &text[..header_end];
+                        let content_length = headers
+                            .lines()
+                            .find_map(|line| {
+                                line.strip_prefix("content-length:")
+                                    .or_else(|| line.strip_prefix("Content-Length:"))
+                            })
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if request.len() >= header_end + 4 + content_length {
+                            break;
+                        }
+                    }
+                }
+                requests.push(String::from_utf8_lossy(&request).to_string());
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+            requests
+        });
+        (address, handle)
+    }
+
     #[test]
     fn factory_accepts_only_clickhouse_credential_profiles() {
         let factory = ClickHouseProviderFactory;
@@ -1092,7 +1166,11 @@ mod tests {
         assert_eq!(value(&profile_one, "default_format"), Some("JSONCompact"));
         assert_eq!(
             value(&profile_one, "http_write_exception_in_output_format"),
-            Some("1")
+            None
+        );
+        assert_eq!(
+            value(&profile_one, "output_format_json_quote_64bit_integers"),
+            None
         );
         assert_eq!(value(&profile_one, "max_result_rows"), None);
         assert_eq!(value(&profile_one, "result_overflow_mode"), None);
@@ -1104,6 +1182,86 @@ mod tests {
         };
         let writable_params = provider.query_parameters(&writable, PROFILE_MODE_UNKNOWN);
         assert_eq!(value(&writable_params, "readonly"), None);
+    }
+
+    #[tokio::test]
+    async fn user_query_error_does_not_downgrade_profile_mode() {
+        let (address, handle) = mock_server_sequence(vec![
+            (
+                "500 Internal Server Error",
+                "Code: 164. DB::Exception: Cannot modify 'readonly' setting in readonly mode.",
+            ),
+            ("200 OK", ""),
+        ])
+        .await;
+        let provider = open_provider(&profile_for(address)).await;
+        let error = provider
+            .execute(QueryRequest::new("SELECT 1").with_read_only(true))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, CoreError::ReadOnlyViolation(_)), "{error}");
+
+        let requests = handle.await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].contains("SELECT 1"), "{}", requests[1]);
+        assert!(
+            requests
+                .iter()
+                .all(|request| !request.contains("readonly=2")),
+            "{requests:?}"
+        );
+        assert_eq!(
+            provider.profile_mode.load(Ordering::Acquire),
+            PROFILE_MODE_UNKNOWN
+        );
+    }
+
+    #[tokio::test]
+    async fn readonly_profile_fallback_is_confirmed_by_fixed_probe() {
+        let (address, handle) = mock_server_sequence(vec![
+            (
+                "500 Internal Server Error",
+                "Code: 164. DB::Exception: Cannot modify 'max_result_rows' setting in readonly mode.",
+            ),
+            (
+                "500 Internal Server Error",
+                "Code: 164. DB::Exception: Cannot modify 'max_result_rows' setting in readonly mode.",
+            ),
+            ("200 OK", ""),
+            (
+                "200 OK",
+                r#"{"meta":[{"name":"n","type":"UInt8"}],"data":[[42]]}"#,
+            ),
+        ])
+        .await;
+        let provider = open_provider(&profile_for(address)).await;
+        let result = provider
+            .execute(QueryRequest::new("SELECT 42 AS n").with_read_only(true))
+            .await
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+
+        let requests = handle.await.unwrap();
+        assert_eq!(requests.len(), 4);
+        for probe in &requests[1..=2] {
+            assert!(probe.contains("SELECT 1"), "{probe}");
+        }
+        for reduced in &requests[2..=3] {
+            assert!(reduced.contains("readonly=1"), "{reduced}");
+            assert!(!reduced.contains("max_result_rows"), "{reduced}");
+            assert!(
+                !reduced.contains("http_write_exception_in_output_format"),
+                "{reduced}"
+            );
+            assert!(
+                !reduced.contains("output_format_json_quote_64bit_integers"),
+                "{reduced}"
+            );
+        }
+        assert_eq!(
+            provider.profile_mode.load(Ordering::Acquire),
+            PROFILE_MODE_READONLY_ONE
+        );
     }
 
     #[test]
